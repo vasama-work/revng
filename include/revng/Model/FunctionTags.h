@@ -30,6 +30,8 @@ extern Tag ClobbererFunction;
 extern Tag WriterFunction;
 extern Tag ReaderFunction;
 extern Tag OpaqueReturnAddressFunction;
+/// Opaque functions replacing calls to helpers (see `RemoveHelperCallsPass`)
+extern Tag OriginalHelperMarker;
 extern Tag CSV;
 inline const char *UniqueIDMDName = "revng.unique_id";
 extern Tag ScopeCloserMarker;

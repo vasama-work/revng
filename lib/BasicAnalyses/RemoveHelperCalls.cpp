@@ -8,6 +8,7 @@
 #include "llvm/ADT/SmallVector.h"
 
 #include "revng/BasicAnalyses/RemoveHelperCalls.h"
+#include "revng/Model/FunctionTags.h"
 #include "revng/Support/EmitAbort.h"
 #include "revng/Support/IRBuilder.h"
 #include "revng/Support/IRHelpers.h"
@@ -39,7 +40,15 @@ RemoveHelperCallsPass::run(llvm::Function &F,
   OFPOriginalHelper.setMemoryEffects(MemoryEffects::readOnly());
   OFPOriginalHelper.addFnAttribute(Attribute::NoUnwind);
   OFPOriginalHelper.addFnAttribute(Attribute::WillReturn);
-  OFPOriginalHelper.setTags({ &FunctionTags::UniquedByPrototype });
+  OFPOriginalHelper.setTags({ &FunctionTags::UniquedByPrototype,
+                              &FunctionTags::OriginalHelperMarker });
+
+  // Reuse the markers created by previous runs, if any: otherwise, a new
+  // marker is created at each run and the number of functions in the module
+  // keeps growing (e.g., when running on each function outlined by
+  // `CFGAnalyzer`)
+  OFPOriginalHelper
+    .initializeFromReturnType(FunctionTags::OriginalHelperMarker);
 
   revng::IRBuilder Builder(F.getContext());
   for (auto *I : ToReplace) {
