@@ -67,6 +67,18 @@ CREATE TEMPORARY TABLE additional_objects_{uuid}(
 CREATE TEMPORARY TABLE invalidated_objects_{uuid}(
     object_row_id   INT NOT NULL
 ) STRICT;
+
+CREATE TEMPORARY TABLE matched_dependencies_{uuid}(
+    savepoint_id_start   INT NOT NULL,
+    savepoint_id_end     INT NOT NULL,
+    configuration_hash   TEXT NOT NULL,
+    object_id            BLOB NOT NULL
+) STRICT;
+
+CREATE TEMPORARY TABLE savepoint_ranges_{uuid}(
+    savepoint_id_start   INT NOT NULL,
+    savepoint_id_end     INT NOT NULL
+) STRICT;
 """
 
 HAS_QUERY = """
@@ -121,45 +133,68 @@ PUT_DEPENDENCIES_QUERY = "REPLACE INTO dependencies VALUES (?, ?, ?, ?, ?, ?)"
 #       the time being this is specialized for the current structure where
 #       there's only children of root, so the check becomes:
 #       `dependencies.object_id != x'' AND objects.object_id = x''`
+#
+# The queries are written so that their cost depends on what is invalidated,
+# not on the size of the tables (the cache of a large binary has hundreds of
+# thousands of objects and millions of dependencies):
+# * The matched dependencies are put in a temporary table, which drives the
+#   join with `objects` (`CROSS JOIN` fixes the order), and the two cases of
+#   (3) are two separate queries, so that both can look up
+#   `objects.object_id` in its index (forced with `INDEXED BY`, since without
+#   statistics SQLite would prefer the `configuration_hash` index, which is
+#   useless when there's a single configuration).
+# * Deleting the dependencies of the invalidated objects looks them up in the
+#   primary key of `dependencies`, which starts with `savepoint_id_start,
+#   savepoint_id_end`: going through the (few) distinct savepoint ranges lets
+#   it use the following columns too, instead of scanning all the entries of
+#   a savepoint.
 INVALIDATE_QUERY = """
+INSERT INTO matched_dependencies_{uuid}
+        SELECT savepoint_id_start, savepoint_id_end, configuration_hash, object_id
+        FROM dependencies
+        WHERE dependencies.model_path IN (SELECT path FROM model_paths_{uuid})
+    UNION
+        SELECT savepoint_id_start, savepoint_id_end, configuration_hash, object_id
+        FROM additional_objects_{uuid}
+;
+
 INSERT INTO invalidated_objects_{uuid}
-    SELECT DISTINCT objects.rowid
-    FROM objects
-    JOIN (
-            SELECT savepoint_id_start, savepoint_id_end, configuration_hash, object_id
-            FROM dependencies
-            WHERE dependencies.model_path IN (SELECT path FROM model_paths_{uuid})
-        UNION
-            SELECT savepoint_id_start, savepoint_id_end, configuration_hash, object_id
-            FROM additional_objects_{uuid}
-    ) AS dependencies
-    WHERE (
-            (
-              objects.object_id >= dependencies.object_id
-              AND objects.object_id <= CAST((dependencies.object_id || {objectid_mask}) AS BLOB)
-            ) OR (
-              dependencies.object_id != x'' AND objects.object_id = x''
-            )
-          )
+        SELECT objects.rowid
+        FROM matched_dependencies_{uuid} AS dependencies
+        CROSS JOIN objects INDEXED BY object_id_on_object
+        WHERE objects.object_id >= dependencies.object_id
+          AND objects.object_id <= CAST((dependencies.object_id || {objectid_mask}) AS BLOB)
+          AND objects.configuration_hash = dependencies.configuration_hash
+          AND objects.savepoint_id >= dependencies.savepoint_id_start
+          AND objects.savepoint_id <= dependencies.savepoint_id_end
+    UNION
+        SELECT objects.rowid
+        FROM matched_dependencies_{uuid} AS dependencies
+        CROSS JOIN objects INDEXED BY object_id_on_object
+        WHERE dependencies.object_id != x''
+          AND objects.object_id = x''
           AND objects.configuration_hash = dependencies.configuration_hash
           AND objects.savepoint_id >= dependencies.savepoint_id_start
           AND objects.savepoint_id <= dependencies.savepoint_id_end
 ;
 
+INSERT INTO savepoint_ranges_{uuid}
+    SELECT DISTINCT savepoint_id_start, savepoint_id_end FROM dependencies
+;
+
 DELETE FROM dependencies
-WHERE rowid in (
-    SELECT DISTINCT dependencies.rowid
-    FROM dependencies
-    JOIN (
-        SELECT savepoint_id, container_id, configuration_hash, object_id
-        FROM objects
-        WHERE rowid IN (SELECT object_row_id FROM invalidated_objects_{uuid})
-    ) AS invalidated_objects
-    WHERE
-        dependencies.savepoint_id_start = invalidated_objects.savepoint_id
-        AND dependencies.container_id = invalidated_objects.container_id
-        AND dependencies.configuration_hash = invalidated_objects.configuration_hash
-        AND dependencies.object_id = invalidated_objects.object_id
+WHERE rowid IN (
+    SELECT dependencies.rowid
+    FROM invalidated_objects_{uuid} AS invalidated
+    CROSS JOIN objects ON objects.rowid = invalidated.object_row_id
+    CROSS JOIN savepoint_ranges_{uuid} AS ranges
+    CROSS JOIN dependencies
+    WHERE ranges.savepoint_id_start = objects.savepoint_id
+      AND dependencies.savepoint_id_start = ranges.savepoint_id_start
+      AND dependencies.savepoint_id_end = ranges.savepoint_id_end
+      AND dependencies.container_id = objects.container_id
+      AND dependencies.configuration_hash = objects.configuration_hash
+      AND dependencies.object_id = objects.object_id
 );
 """
 
@@ -617,6 +652,8 @@ class LocalStorageProvider(StorageProvider):
             cursor.execute(f"DROP TABLE additional_objects_{table_uuid};")
             cursor.execute(f"DROP TABLE model_paths_{table_uuid};")
             cursor.execute(f"DROP TABLE invalidated_objects_{table_uuid};")
+            cursor.execute(f"DROP TABLE matched_dependencies_{table_uuid};")
+            cursor.execute(f"DROP TABLE savepoint_ranges_{table_uuid};")
             # Write the last_change field
             self._write_metadata(cursor, _MetadataUpdate.OBJECT_SAVE)
         return dict(invalidated)
