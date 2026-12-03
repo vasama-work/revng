@@ -421,56 +421,58 @@ MaterializedValue JumpTargetManager::readFromPointer(MetaAddress LoadAddress,
   unsigned MatchCount = 0;
   MaterializedValue Result;
 
-  // Check dynamic functions-related relocations
-  for (const model::DynamicFunction &Function :
-       Model->ImportedDynamicFunctions()) {
-    for (const model::Relocation &Relocation : Function.Relocations()) {
-      uint64_t Addend = Relocation.Addend();
-      uint64_t RelocationSize = Relocation.Size();
-      if (LoadAddress == Relocation.Address() and LoadSize == RelocationSize) {
-        revng_log(ReadFromPointerLog,
-                  "Found a DynamicFunction relocation:\n"
-                    << Relocation.toString());
+  // Only the relocations applying at LoadAddress can match
+  ArrayRef<DynamicFunctionRelocation> DynamicFunctionRelocations;
+  ArrayRef<SegmentRelocation> SegmentRelocations;
+  auto RelocationsIt = RelocationsByAddress.find(LoadAddress);
+  if (RelocationsIt != RelocationsByAddress.end()) {
+    DynamicFunctionRelocations = RelocationsIt->second.DynamicFunctions;
+    SegmentRelocations = RelocationsIt->second.Segments;
+  }
 
-        // TODO: add this to model verify
-        revng_assert(not StringRef(Function.Name()).contains('\0'));
-        if (Relocation.Type() == model::RelocationType::Absolute) {
-          Result = MaterializedValue::fromSymbol(Function.Name(),
-                                                 NewAPInt(Addend));
-        } else {
-          // The distance from a symbol cannot be represented
-          Result = MaterializedValue::invalid();
-        }
-        ++MatchCount;
+  // Check dynamic functions-related relocations
+  for (auto [Function, Relocation] : DynamicFunctionRelocations) {
+    uint64_t Addend = Relocation->Addend();
+    if (LoadSize == Relocation->Size()) {
+      revng_log(ReadFromPointerLog,
+                "Found a DynamicFunction relocation:\n"
+                  << Relocation->toString());
+
+      // TODO: add this to model verify
+      revng_assert(not StringRef(Function->Name()).contains('\0'));
+      if (Relocation->Type() == model::RelocationType::Absolute) {
+        Result = MaterializedValue::fromSymbol(Function->Name(),
+                                               NewAPInt(Addend));
+      } else {
+        // The distance from a symbol cannot be represented
+        Result = MaterializedValue::invalid();
       }
+      ++MatchCount;
     }
   }
 
   // Check segment-related relocations
-  for (const model::Segment &Segment : Model->Segments()) {
-    for (const model::Relocation &Relocation : Segment.Relocations()) {
-      uint64_t Addend = Relocation.Addend();
-      uint64_t RelocationSize = Relocation.Size();
-      if (LoadAddress == Relocation.Address() and LoadSize == RelocationSize) {
-        MetaAddress Address = Segment.StartAddress() + Addend;
-        if (Address.isValid()) {
-          revng_log(ReadFromPointerLog,
-                    "Found a Segment relocation:\n"
-                      << Relocation.toString());
-          APInt Value = NewAPInt(Address.address());
+  for (auto [Segment, Relocation] : SegmentRelocations) {
+    uint64_t Addend = Relocation->Addend();
+    if (LoadSize == Relocation->Size()) {
+      MetaAddress Address = Segment->StartAddress() + Addend;
+      if (Address.isValid()) {
+        revng_log(ReadFromPointerLog,
+                  "Found a Segment relocation:\n"
+                    << Relocation->toString());
+        APInt Value = NewAPInt(Address.address());
 
-          // A PC-relative relocation writes the distance from where it applies
-          if (Relocation.Type() == model::RelocationType::PCRelative)
-            Value -= NewAPInt(LoadAddress.address());
+        // A PC-relative relocation writes the distance from where it applies
+        if (Relocation->Type() == model::RelocationType::PCRelative)
+          Value -= NewAPInt(LoadAddress.address());
 
-          if (BinaryView.isReadOnly(LoadAddress, LoadSize))
-            Result = MaterializedValue::fromConstant(Value);
-          else
-            Result = MaterializedValue::fromMutable(Value);
-          ++MatchCount;
-        } else {
-          // TODO: log message
-        }
+        if (BinaryView.isReadOnly(LoadAddress, LoadSize))
+          Result = MaterializedValue::fromConstant(Value);
+        else
+          Result = MaterializedValue::fromMutable(Value);
+        ++MatchCount;
+      } else {
+        // TODO: log message
       }
     }
   }
@@ -531,6 +533,8 @@ JumpTargetManager::JumpTargetManager(Function *TheFunction,
 
   // Collect executable ranges from the model
   ExecutableRanges = Model->executableRanges();
+
+  indexRelocations();
 
   if (RegisterJTLog.isEnabled()) {
     RegisterJTLog << "Executable ranges:\n";
@@ -602,6 +606,19 @@ void JumpTargetManager::harvestGlobalData() {
   revng_log(JTCountLog,
             "JumpTargets found in global data: " << std::dec
                                                  << Unexplored.size());
+}
+
+void JumpTargetManager::indexRelocations() {
+  for (const model::DynamicFunction &Function :
+       Model->ImportedDynamicFunctions())
+    for (const model::Relocation &Relocation : Function.Relocations())
+      RelocationsByAddress[Relocation.Address()]
+        .DynamicFunctions.emplace_back(&Function, &Relocation);
+
+  for (const model::Segment &Segment : Model->Segments())
+    for (const model::Relocation &Relocation : Segment.Relocations())
+      RelocationsByAddress[Relocation.Address()]
+        .Segments.emplace_back(&Segment, &Relocation);
 }
 
 void JumpTargetManager::findRelocatedCodePointers() {

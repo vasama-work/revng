@@ -15,6 +15,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/MemorySSAUpdater.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/PassManager.h"
@@ -546,6 +547,9 @@ private:
   /// Register as jump targets the code pointers described by relocations
   void findRelocatedCodePointers();
 
+  /// Fill `RelocationsByAddress` from the model
+  void indexRelocations();
+
   /// Register \p PC, stored at \p Location, as a jump target
   void registerCodePointer(MetaAddress Location, MetaAddress PC);
 
@@ -574,6 +578,24 @@ private:
 
   llvm::Function *ExitTB;
   MetaAddressRangeSet ExecutableRanges;
+
+  using DynamicFunctionRelocation = std::pair<const model::DynamicFunction *,
+                                              const model::Relocation *>;
+  using SegmentRelocation = std::pair<const model::Segment *,
+                                      const model::Relocation *>;
+
+  /// The relocations of the model that apply at a given address, in the order
+  /// in which `readFromPointer` considers them: those of the dynamic functions,
+  /// then those of the segments, both in model order
+  struct RelocationsAtAddress {
+    llvm::SmallVector<DynamicFunctionRelocation, 1> DynamicFunctions;
+    llvm::SmallVector<SegmentRelocation, 1> Segments;
+  };
+
+  /// The relocations of the model, indexed by the address they apply to, so
+  /// that `readFromPointer` doesn't scan all of them for each load. Like
+  /// `ExecutableRanges`, it's computed once, in the constructor.
+  std::map<MetaAddress, RelocationsAtAddress> RelocationsByAddress;
 
   llvm::BasicBlock *Dispatcher;
   llvm::SwitchInst *DispatcherSwitch;
