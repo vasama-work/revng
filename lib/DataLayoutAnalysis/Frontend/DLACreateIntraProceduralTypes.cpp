@@ -864,6 +864,47 @@ bool Builder::connectToFuncsWithSamePrototype(const llvm::CallInst *Call) {
   return Changed;
 }
 
+void Builder::equateWithPointersToPointee(LayoutTypeSystemNode *AccessNode,
+                                          LayoutTypeSystemNode *PointeeNode,
+                                          uint64_t AccessSize,
+                                          const llvm::DataLayout &DL) {
+  // Equality links are only used to compute equality classes (see
+  // `CollapseEqualitySCC`): linking AccessNode to each of the nodes that point
+  // to PointeeNode, as done originally, gives the same classes as linking it to
+  // one node in each of their classes, but it's quadratic in the number of
+  // accesses to the same pointee, in links and in time.
+  PointeeState &State = Pointees[PointeeNode];
+  if (State.LastAccess != nullptr
+      and PointeeNode->Predecessors.size() == State.PredecessorsCount + 1) {
+    // Since the last access, the only new predecessor of PointeeNode is
+    // AccessNode: all the others are in the class of the last access already.
+    TS.addEqualityLink(State.LastAccess, AccessNode);
+    EqualPointers.join(State.LastAccess, AccessNode);
+  } else {
+    // The first access to PointeeNode, or something else gave it predecessors
+    // in the meantime: go through all the nodes pointing to it.
+    using PointerGraph = EdgeFilteredGraph<LayoutTypeSystemNode *,
+                                           isPointerEdge>;
+    using InversePointerGraph = llvm::Inverse<PointerGraph>;
+    for (LayoutTypeSystemNode *PointerToPointee :
+         llvm::children<InversePointerGraph>(PointeeNode)) {
+      revng_assert(couldHoldAPointer(AccessSize, Model, DL));
+      // Two values of different widths can both hold a pointer, so the sizes
+      // need not match, they only both have to fit one.
+      revng_assert(couldHoldAPointer(PointerToPointee->Size, Model, DL));
+      if (PointerToPointee != AccessNode
+          and EqualPointers.find(PointerToPointee)
+                != EqualPointers.find(AccessNode)) {
+        TS.addEqualityLink(PointerToPointee, AccessNode);
+        EqualPointers.join(PointerToPointee, AccessNode);
+      }
+    }
+  }
+
+  State.PredecessorsCount = PointeeNode->Predecessors.size();
+  State.LastAccess = AccessNode;
+}
+
 bool Builder::createIntraproceduralTypes(llvm::Module &M) {
   bool Changed = false;
   InstanceLinkAdder ILA(Model, *this);
@@ -992,19 +1033,8 @@ bool Builder::createIntraproceduralTypes(llvm::Module &M) {
           TS.addPointerLink(AccessNode, PointeeNode);
 
           // If the pointee already has nodes that point to it, their type must
-          // be the same as the type of PointerNode, so add an equality link.
-          using PointerGraph = EdgeFilteredGraph<LayoutTypeSystemNode *,
-                                                 isPointerEdge>;
-          using InversePointerGraph = llvm::Inverse<PointerGraph>;
-          for (LayoutTypeSystemNode *PointerToPointee :
-               llvm::children<InversePointerGraph>(PointeeNode)) {
-            revng_assert(couldHoldAPointer(AccessSize, Model, DL));
-            // Two values of different widths can both hold a pointer, so the
-            // sizes need not match, they only both have to fit one.
-            revng_assert(couldHoldAPointer(PointerToPointee->Size, Model, DL));
-            if (PointerToPointee != AccessNode)
-              TS.addEqualityLink(PointerToPointee, AccessNode);
-          }
+          // be the same as the type of PointerNode, so they must be equal.
+          equateWithPointersToPointee(AccessNode, PointeeNode, AccessSize, DL);
 
           continue;
         }

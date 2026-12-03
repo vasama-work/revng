@@ -6,6 +6,7 @@
 
 #include <ranges>
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Pass.h"
@@ -146,6 +147,56 @@ private:
   /// first `llvm::CallInst` found with that prototype,
   PrototypesMapT VisitedPrototypes;
 
+  /// Union-find over the nodes made equal by `equateWithPointersToPointee`
+  class EqualNodes {
+  private:
+    /// The parent of each node that is not the representative of its class
+    llvm::DenseMap<const LayoutTypeSystemNode *, const LayoutTypeSystemNode *>
+      Parent;
+
+  public:
+    const LayoutTypeSystemNode *find(const LayoutTypeSystemNode *Node) {
+      const LayoutTypeSystemNode *Root = Node;
+      for (auto It = Parent.find(Root); It != Parent.end();
+           It = Parent.find(Root))
+        Root = It->second;
+
+      // Path compression
+      while (Node != Root) {
+        auto It = Parent.find(Node);
+        const LayoutTypeSystemNode *Next = It->second;
+        It->second = Root;
+        Node = Next;
+      }
+
+      return Root;
+    }
+
+    void join(const LayoutTypeSystemNode *A, const LayoutTypeSystemNode *B) {
+      A = find(A);
+      B = find(B);
+      if (A != B)
+        Parent[A] = B;
+    }
+
+    void clear() { Parent.clear(); }
+  };
+
+  /// For each node that memory accesses point to, the state of
+  /// `equateWithPointersToPointee` after the last access
+  struct PointeeState {
+    /// The number of predecessors of the pointee after the last access
+    size_t PredecessorsCount = 0;
+
+    /// The node of the last access, which is in the same equality class as
+    /// all the nodes that pointed to the pointee then
+    LayoutTypeSystemNode *LastAccess = nullptr;
+  };
+
+  /// State of `equateWithPointersToPointee`, kept across all the modules
+  llvm::DenseMap<const LayoutTypeSystemNode *, PointeeState> Pointees;
+  EqualNodes EqualPointers;
+
 private:
   LayoutTypeSystemNode *getLayoutType(const llvm::Value *V, unsigned Id);
 
@@ -177,6 +228,14 @@ private:
   bool createInterproceduralTypes(llvm::Module &M,
                                   const SegmentNodeMapT &Segments);
   bool createIntraproceduralTypes(llvm::Module &M);
+
+  /// Put \p AccessNode, which has just got a pointer edge to \p PointeeNode, in
+  /// the same equality class as all the other nodes with a pointer edge to
+  /// \p PointeeNode, adding as few equality links as possible
+  void equateWithPointersToPointee(LayoutTypeSystemNode *AccessNode,
+                                   LayoutTypeSystemNode *PointeeNode,
+                                   uint64_t AccessSize,
+                                   const llvm::DataLayout &DL);
 
   /// Collect LayoutTypePtrs and place them in the right position
   void createValuesList();
@@ -230,6 +289,8 @@ public:
     createValuesList();
     VisitedValues.clear();
     VisitedPrototypes.clear();
+    Pointees.clear();
+    EqualPointers.clear();
   }
 
   /// Given an indirect Call instruction, check if it shares the model
