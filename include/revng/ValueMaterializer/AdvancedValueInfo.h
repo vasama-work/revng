@@ -5,6 +5,9 @@
 //
 
 #include <map>
+#include <vector>
+
+#include "llvm/ADT/SmallSet.h"
 
 #include "revng/ADT/ConstantRangeSet.h"
 #include "revng/MFP/Graph.h"
@@ -30,12 +33,25 @@ public:
   using ExtraStateType = mfp::NoExtraState;
 
 private:
+  /// An instruction whose range we track, along with the instructions whose
+  /// constraints can be used for it: the instruction itself and, if requested,
+  /// its truncated and zero-extended versions.
+  struct TrackedInstruction {
+    llvm::Instruction *I = nullptr;
+    llvm::SmallSet<llvm::Instruction *, 4> Candidates;
+  };
+
+private:
   llvm::LazyValueInfo &LVI;
   DataFlowRangeAnalysis &DFRA;
   const llvm::DominatorTree &DT;
   llvm::Instruction *Context;
-  llvm::SmallPtrSetImpl<llvm::Instruction *> &Instructions;
-  bool ZeroExtendConstraints = false;
+
+  /// Computed once in the constructor: collecting the candidates requires
+  /// walking the users of each instruction, which can be expensive (in the root
+  /// function some values have 100k+ users), and the transfer function runs
+  /// many times.
+  std::vector<TrackedInstruction> TrackedInstructions;
 
 public:
   AdvancedValueInfoMFI(llvm::LazyValueInfo &LVI,
@@ -43,13 +59,7 @@ public:
                        const llvm::DominatorTree &DT,
                        llvm::Instruction *Context,
                        InstructionsSet &Instructions,
-                       bool ZeroExtendConstraints) :
-    LVI(LVI),
-    DFRA(DFRA),
-    DT(DT),
-    Context(Context),
-    Instructions(Instructions),
-    ZeroExtendConstraints(ZeroExtendConstraints) {}
+                       bool ZeroExtendConstraints);
 
 public:
   LatticeElement combineValues(const LatticeElement &LHS,
