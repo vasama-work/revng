@@ -218,6 +218,25 @@ revng_add_test(NAME test_model COMMAND test_model)
 set_tests_properties(test_model PROPERTIES LABELS "unit")
 
 #
+# test_tracking_session
+#
+
+revng_add_test_executable(test_tracking_session "${SRC}/TrackingSession.cpp")
+target_compile_definitions(test_tracking_session
+                           PRIVATE "BOOST_TEST_DYN_LINK=1")
+target_include_directories(test_tracking_session
+                           PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(
+  test_tracking_session
+  revngSupport
+  revngUnitTestHelpers
+  revngModel
+  Boost::unit_test_framework
+  ${LLVM_LIBRARIES})
+revng_add_test(NAME test_tracking_session COMMAND test_tracking_session)
+set_tests_properties(test_tracking_session PROPERTIES LABELS "unit")
+
+#
 # test_upcastablepointer
 #
 

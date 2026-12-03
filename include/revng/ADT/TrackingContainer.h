@@ -74,6 +74,10 @@ private:
 
   mutable bool TrackingIsActive = false;
 
+  /// Value of detail::TrackingEpoch the last time this container reported a
+  /// recorded key to the active tracking sessions.
+  mutable uint32_t ReportedEpoch = 0;
+
 public:
   /// \defgroup Methods related to tracking
   /// @{
@@ -81,10 +85,7 @@ public:
   void stopTracking() const { TrackingIsActive = false; }
   void clearTracking() const {
     Exact.clear();
-    NonExisting = {};
-    NonExisting.push_back(TrackingSet());
-    Existing = {};
-    Existing.push_back(llvm::BitVector(Content.size()));
+    clearKeyTracking();
     TrackingIsActive = true;
   }
 
@@ -104,12 +105,36 @@ public:
   }
 
   void trackingPush() const {
-    Existing.push_back(llvm::BitVector(Content.size()));
-    NonExisting.push_back(TrackingSet());
+    pushKeyTracking();
     Exact.push();
   }
 
   void trackingPop() const {
+    popKeyTracking();
+    Exact.pop();
+  }
+
+  /// @}
+
+private:
+  /// \defgroup Tracking of the requested keys alone, without Exact. Used by
+  ///           the methods above and by incremental tracking sessions, which
+  ///           handle Exact as any other AccessTracker.
+  /// @{
+
+  void clearKeyTracking() const {
+    NonExisting = {};
+    NonExisting.push_back(TrackingSet());
+    Existing = {};
+    Existing.push_back(llvm::BitVector(Content.size()));
+  }
+
+  void pushKeyTracking() const {
+    Existing.push_back(llvm::BitVector(Content.size()));
+    NonExisting.push_back(TrackingSet());
+  }
+
+  void popKeyTracking() const {
     Existing.pop_back();
     if (Existing.empty())
       Existing.push_back(llvm::BitVector(Content.size()));
@@ -117,8 +142,26 @@ public:
     NonExisting.pop_back();
     if (NonExisting.empty())
       NonExisting.push_back(TrackingSet());
+  }
 
-    Exact.pop();
+  /// No layer records a requested key.
+  bool keyTrackingIsEmpty() const {
+    for (const llvm::BitVector &Layer : Existing)
+      if (Layer.any())
+        return false;
+    for (const TrackingSet &Layer : NonExisting)
+      if (not Layer.empty())
+        return false;
+    return true;
+  }
+
+  /// Report the first key recorded in this epoch to the tracking sessions.
+  void onKeyRecorded() const {
+    uint32_t Epoch = detail::TrackingEpoch.load(std::memory_order_relaxed);
+    if (ReportedEpoch == Epoch)
+      return;
+    ReportedEpoch = Epoch;
+    detail::reportContainerKeyRecorded(this);
   }
 
   /// @}
@@ -341,6 +384,7 @@ public:
 
     if (Quantity == 0) {
       NonExisting.back().insert(Key);
+      onKeyRecorded();
     } else {
       markExistingKey(Key);
     }
@@ -352,8 +396,10 @@ public:
   value_type *tryGet(const key_type &Key) {
     auto Iter = Content.find(Key);
     if (Iter == Content.end()) {
-      if (TrackingIsActive)
+      if (TrackingIsActive) {
         NonExisting.back().insert(Key);
+        onKeyRecorded();
+      }
       return nullptr;
     }
 
@@ -367,8 +413,10 @@ public:
 #endif
     auto Iter = Content.find(Key);
     if (Iter == Content.end()) {
-      if (TrackingIsActive)
+      if (TrackingIsActive) {
         NonExisting.back().insert(Key);
+        onKeyRecorded();
+      }
       return nullptr;
     }
 
@@ -463,6 +511,7 @@ private:
     revng_assert(Existing.back().size() == Content.size());
 
     Existing.back()[std::distance(Content.begin(), Iter)] = true;
+    onKeyRecorded();
   }
 
   TrackingSet getNonExistingRequestedKeys() const {
@@ -477,9 +526,7 @@ private:
     TrackingSet Set;
     for (auto &BitVector : Existing) {
       revng_assert(Content.size() == BitVector.size());
-      for (size_t I = 0; I < Content.size(); I++) {
-        if (not BitVector[I])
-          continue;
+      for (unsigned I : BitVector.set_bits()) {
         using KOT = KeyedObjectTraits<value_type>;
         Set.insert(KOT::key(*std::next(Content.begin(), I)));
       }

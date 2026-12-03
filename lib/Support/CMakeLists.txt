@@ -7,6 +7,7 @@ revng_add_library_internal(
   SHARED
   Configuration.cpp
   ProgramRunner.cpp
+  AccessTracker.cpp
   Assert.cpp
   BasicBlockID.cpp
   CDataModel.cpp

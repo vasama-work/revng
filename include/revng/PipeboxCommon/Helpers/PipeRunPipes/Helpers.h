@@ -4,8 +4,13 @@
 // This file is distributed under the MIT License. See LICENSE.md for details.
 //
 
+#include "revng/Model/Binary.h"
 #include "revng/PipeboxCommon/Concepts.h"
 #include "revng/PipeboxCommon/Model.h"
+#include "revng/TupleTree/TrackingSession.h"
+
+// Instantiated once, in revngModel
+extern template class revng::TrackingSession<model::Binary>;
 
 //
 // ObjectDependenciesHelper
@@ -14,6 +19,9 @@
 /// Helper class that handles most of the heavy lifting around generating a
 /// `ObjectDependencies` object. This is model-aware and uses the model tracking
 /// functionality to automatically populate the `ObjectDependencies` object.
+///
+/// Tracking goes through a TrackingSession, so that the cost of committing an
+/// object depends on what was read, not on the size of the model.
 class ObjectDependenciesHelper {
 private:
   const model::Binary &Binary;
@@ -21,20 +29,20 @@ private:
   revng::pypeline::ObjectDependencies Dependencies;
   bool DependenciesTaken = false;
 
+  /// Equivalent to Tracking::clearAndResume(Binary) on construction and to
+  /// Tracking::stop(Binary) on destruction
+  revng::TrackingSession<model::Binary> Session;
+
 public:
   ObjectDependenciesHelper(const Model &Model,
                            const revng::pypeline::Request &Outgoing,
                            size_t DependenciesSize) :
     Binary(*Model.get().get()),
     Outgoing(Outgoing),
-    Dependencies(DependenciesSize) {
-    revng::Tracking::clearAndResume(Binary);
-  }
+    Dependencies(DependenciesSize),
+    Session(Binary) {}
 
-  ~ObjectDependenciesHelper() {
-    revng_assert(DependenciesTaken);
-    revng::Tracking::stop(Binary);
-  }
+  ~ObjectDependenciesHelper() { revng_assert(DependenciesTaken); }
 
   ObjectDependenciesHelper(const ObjectDependenciesHelper &) = delete;
   ObjectDependenciesHelper &
@@ -71,11 +79,11 @@ public:
 
   /// Add a "layer" to the tracking, the paths read by the `commit*` functions
   /// will only be present until the call to `popReadFields`
-  void pushReadFields() { revng::Tracking::push(Binary); }
+  void pushReadFields() { Session.push(); }
 
   /// Remove a "layer" to the tracking, paths read since the last
   /// `pushReadFields` will no longer be present when `commit*` is called
-  void popReadFields() { revng::Tracking::pop(Binary); }
+  void popReadFields() { Session.pop(); }
 
   /// Retrieve the ObjectDependencies. This needs to be called exactly once,
   /// otherwise an assertion will be hit.
@@ -122,7 +130,7 @@ public:
 private:
   std::vector<std::string> getReadPaths() {
     std::vector<std::string> Result;
-    ReadFields ReadFieldsStruct = revng::Tracking::collect(Binary);
+    ReadFields ReadFieldsStruct = Session.collect();
     for (const TupleTreePath &Path : ReadFieldsStruct.Read)
       Result.push_back(*pathAsString<model::Binary>(Path));
     for (const TupleTreePath &Path : ReadFieldsStruct.ExactVectors)

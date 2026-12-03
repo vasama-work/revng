@@ -20,6 +20,7 @@
 #include "revng/Model/TypeSystemPrinter.h"
 #include "revng/Model/VerifyHelper.h"
 #include "revng/Support/CommandLine.h"
+#include "revng/TupleTree/TrackingSession.h"
 
 #include "NamespaceBuilder.h"
 
@@ -637,3 +638,6 @@ std::pair<model::Segment *, uint64_t>
 model::Binary::getSegmentFor(const MetaAddress &Address) {
   return getSegmentForImpl(*this, Address);
 }
+
+// Used by ObjectDependenciesHelper, instantiated once here
+template class revng::TrackingSession<model::Binary>;
