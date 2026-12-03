@@ -97,6 +97,10 @@ PreservedAnalyses ValueMaterializerPass::run(Function &F,
     return cast<ConstantInt>(Call->getArgOperand(Index))->getLimitedValue();
   };
 
+  // Shared across all the queries below: this is correct since they do not
+  // alter the IR (we only attach metadata)
+  AVICandidatesCache CandidatesCache;
+
   for (CallBase *Call : callersIn(Marker, &F)) {
     // Decode arguments
     revng_assert(Call->arg_size() >= 4);
@@ -121,7 +125,8 @@ PreservedAnalyses ValueMaterializerPass::run(Function &F,
                                                      DFRA,
                                                      DT,
                                                      Limits,
-                                                     Oracle);
+                                                     Oracle,
+                                                     &CandidatesCache);
     if (Results.values())
       Values = std::move(*Results.values());
 

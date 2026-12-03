@@ -43,34 +43,54 @@ static Logger AVILogger("avi");
 
 inline RunningStatistics AVICFEGSizeStatitistics("avi-cfeg-size");
 
+const AVICandidatesCache::CandidatesSet &
+AVICandidatesCache::get(Instruction *I) {
+  auto [It, New] = Cache.try_emplace(I);
+  CandidatesSet &Candidates = It->second;
+  if (not New)
+    return Candidates;
+
+  Candidates.insert(I);
+
+  // Steal constraints from trunc'd versions of this value and use the most
+  // accurate
+  for (User *U : I->users()) {
+    if (auto *Trunc = dyn_cast<TruncInst>(U)) {
+      Candidates.insert(Trunc);
+      for (User *U2 : Trunc->users()) {
+        if (auto *ZExt = dyn_cast<ZExtInst>(U2)) {
+          Candidates.insert(ZExt);
+        }
+      }
+    }
+  }
+
+  return Candidates;
+}
+
 AdvancedValueInfoMFI::AdvancedValueInfoMFI(LazyValueInfo &LVI,
                                            DataFlowRangeAnalysis &DFRA,
                                            const DominatorTree &DT,
                                            Instruction *Context,
                                            InstructionsSet &Instructions,
-                                           bool ZeroExtendConstraints) :
+                                           bool ZeroExtendConstraints,
+                                           AVICandidatesCache
+                                             *CandidatesCache) :
   LVI(LVI), DFRA(DFRA), DT(DT), Context(Context) {
+
+  // If no cache has been provided, use one local to this run
+  AVICandidatesCache LocalCache;
+  if (CandidatesCache == nullptr)
+    CandidatesCache = &LocalCache;
 
   TrackedInstructions.reserve(Instructions.size());
   for (Instruction *I : Instructions) {
     TrackedInstruction &Tracked = TrackedInstructions.emplace_back();
     Tracked.I = I;
-    Tracked.Candidates.insert(I);
-
-    if (ZeroExtendConstraints) {
-      // Steal constraints from trunc'd versions of this value and use the most
-      // accurate
-      for (User *U : I->users()) {
-        if (auto *Trunc = dyn_cast<TruncInst>(U)) {
-          Tracked.Candidates.insert(Trunc);
-          for (User *U2 : Trunc->users()) {
-            if (auto *ZExt = dyn_cast<ZExtInst>(U2)) {
-              Tracked.Candidates.insert(ZExt);
-            }
-          }
-        }
-      }
-    }
+    if (ZeroExtendConstraints)
+      Tracked.Candidates = CandidatesCache->get(I);
+    else
+      Tracked.Candidates.insert(I);
   }
 }
 
@@ -220,7 +240,8 @@ runAVI(const DataFlowGraph &DFG,
        const llvm::DominatorTree &DT,
        llvm::LazyValueInfo &LVI,
        DataFlowRangeAnalysis &DFRA,
-       bool ZeroExtendConstraints) {
+       bool ZeroExtendConstraints,
+       AVICandidatesCache *CandidatesCache) {
   using namespace llvm;
 
   //
@@ -323,7 +344,8 @@ runAVI(const DataFlowGraph &DFG,
                               DT,
                               Context,
                               Targets,
-                              ZeroExtendConstraints);
+                              ZeroExtendConstraints,
+                              CandidatesCache);
 
   AdvancedValueInfoMFI::LatticeElement ExtremalValue;
   for (Instruction *I : Targets)

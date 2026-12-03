@@ -5,6 +5,7 @@
 //
 
 #include <algorithm>
+#include <limits>
 #include <ranges>
 #include <set>
 #include <vector>
@@ -283,12 +284,15 @@ bool hasSuccessor(GraphT Pred, GraphT Succ) {
 /// the `Source` node, stopping at the `Stop` node.
 /// \param Source The node where the DFS starts from
 /// \param Stop The node where the DFS should stop, if present
+/// \param MaxNodes The DFS ends as soon as it has collected this many nodes
 /// \return Note that the return value is a `SmallSetVector`, so we have
 ///         additional guarantees about the deterministic iteration order over
 ///         the returned set
 template<class GraphT, class GT>
 llvm::SmallSetVector<typename llvm::GraphTraits<GraphT>::NodeRef, 4>
-findReachableNodesImpl(GraphT Source, GraphT Stop = nullptr) {
+findReachableNodesImpl(GraphT Source,
+                       GraphT Stop = nullptr,
+                       size_t MaxNodes = std::numeric_limits<size_t>::max()) {
   using NodeRef = typename GT::NodeRef;
 
   using SmallSetVector = llvm::SmallSetVector<NodeRef, 4>;
@@ -309,6 +313,8 @@ findReachableNodesImpl(GraphT Source, GraphT Stop = nullptr) {
   auto End = df_iterator::end(Source, ExtSet);
 
   for (NodeRef Block : llvm::make_range(Begin, End)) {
+    if (DFSNodes.size() == MaxNodes)
+      break;
     DFSNodes.insert(Block);
   }
 
@@ -317,8 +323,10 @@ findReachableNodesImpl(GraphT Source, GraphT Stop = nullptr) {
 
 template<class GraphT, class GT = llvm::GraphTraits<GraphT>>
 inline llvm::SmallSetVector<typename llvm::GraphTraits<GraphT>::NodeRef, 4>
-findReachableNodes(GraphT Source, GraphT Stop = nullptr) {
-  return findReachableNodesImpl<GraphT, GT>(Source, Stop);
+findReachableNodes(GraphT Source,
+                   GraphT Stop = nullptr,
+                   size_t MaxNodes = std::numeric_limits<size_t>::max()) {
+  return findReachableNodesImpl<GraphT, GT>(Source, Stop, MaxNodes);
 }
 
 /// The `nodesBetween` primitive, collects all the nodes present on any path
@@ -343,13 +351,50 @@ nodesBetweenImpl(GraphT Source, GraphT Target) {
   SmallSetVector ForwardDFSNodes = findReachableNodes<NodeRef, FGT>(Source,
                                                                     Target);
 
-  // Perform the backward DFS visit, stopping at the `Source` node
-  SmallSetVector BackwardDFSNodes = findReachableNodes<NodeRef, BGT>(Target,
-                                                                     Source);
+  // Perform the backward DFS visit, stopping at the `Source` node.
+  // The backward visit can be much larger than the forward one (e.g., if
+  // `Target` reaches a dispatcher, it can cover the whole graph), therefore we
+  // stop it as soon as it becomes larger than the forward one, see below.
+  auto MaxBackwardNodes = ForwardDFSNodes.size() + 1;
+  SmallSetVector
+    BackwardDFSNodes = findReachableNodes<NodeRef, BGT>(Target,
+                                                        Source,
+                                                        MaxBackwardNodes);
 
   // Perform the set intersection between the forward and backward set nodes
-  SmallSetVector Result = llvm::set_intersection(ForwardDFSNodes,
-                                                 BackwardDFSNodes);
+  SmallSetVector Result;
+  if (BackwardDFSNodes.size() < MaxBackwardNodes) {
+    // The backward visit is complete
+    Result = llvm::set_intersection(ForwardDFSNodes, BackwardDFSNodes);
+  } else {
+    // The backward visit has been interrupted. Since it's larger than the
+    // forward one, `set_intersection` would iterate over `ForwardDFSNodes` and
+    // check which nodes have been reached by the backward visit. In order to
+    // know this, there's no need for a complete backward visit: consider a
+    // backward path from `Target` to a node `N` in `ForwardDFSNodes`, every
+    // node on it is reachable from `Source` going forward (through `N`)
+    // without going through `Target`, so it's in `ForwardDFSNodes` too.
+    // Therefore, we can perform a backward visit that never leaves
+    // `ForwardDFSNodes`, which is cheaper and gives us the same result.
+    llvm::SmallPtrSet<NodeRef, 16> Reached;
+    llvm::SmallVector<NodeRef, 16> Worklist;
+    Reached.insert(Target);
+    Worklist.push_back(Target);
+    while (not Worklist.empty()) {
+      NodeRef Node = Worklist.pop_back_val();
+      for (NodeRef Child :
+           llvm::make_range(BGT::child_begin(Node), BGT::child_end(Node))) {
+        if (Child != Source and ForwardDFSNodes.contains(Child)
+            and Reached.insert(Child).second) {
+          Worklist.push_back(Child);
+        }
+      }
+    }
+
+    for (NodeRef Node : ForwardDFSNodes)
+      if (Reached.contains(Node))
+        Result.insert(Node);
+  }
 
   // Corner case handling
   if (not Result.empty()) {
