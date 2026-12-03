@@ -314,15 +314,15 @@ private:
   efa::Outliner Outliner;
 
 public:
-  /// \p RootCEAC, if not null, is an analysis cache of the root function of
-  /// \p M to use instead of building one (see efa::Outliner)
+  /// \p SharedState, if not null, is the outliner state to use instead of
+  /// building one (see efa::OutlinerSharedState)
   FunctionOutliner(llvm::Module &M,
                    const model::Binary &Binary,
                    RootFunction &Root,
                    const CSVGlobals &Globals,
-                   const llvm::CodeExtractorAnalysisCache *RootCEAC) :
+                   efa::OutlinerSharedState *SharedState) :
     Oracle(FSOracle::importWithoutPrototypes(M, Globals, Binary)),
-    Outliner(M, Root, Globals, Oracle, RootCEAC) {}
+    Outliner(M, Root, Globals, Oracle, SharedState) {}
 
 public:
   efa::OutlinedFunction outline(MetaAddress Entry,
@@ -645,22 +645,21 @@ Isolate::Isolate(const class Model &Model,
   }
 }
 
-const llvm::CodeExtractorAnalysisCache *Isolate::getSharedRootCEAC() {
-  // Building the analysis cache of root visits all of it: build it once and
-  // share it among the outliners, instead of once per isolated function.
+efa::OutlinerSharedState *Isolate::getSharedOutlinerState() {
+  // An Outliner builds part of its state from the whole of root and of the
+  // module (see efa::OutlinerSharedState): build it once and share it among
+  // the outliners, instead of once per isolated function.
   //
-  // This is equivalent: efa::Outliner::outline clones the blocks to outline
-  // into root and extracts the clones, so the original blocks of root, which
-  // are what the cache describes, never change. The only change CodeExtractor
-  // can make to the rest of the function is moving allocas that only the
-  // extracted code uses: if root has any, don't share the cache.
-  if (not RootCEAC.has_value())
-    RootCEAC.emplace(*ClonedModule->getFunction("root"));
+  // This is equivalent: we only use one outliner at a time, and while
+  // isolating, only the outliners' pool creates opaque return-address
+  // functions, and nothing deletes them.
+  if (not OutlinerState.has_value())
+    OutlinerState.emplace(*ClonedModule);
 
-  if (not RootCEAC->getAllocas().empty())
+  if (not OutlinerState->canBeShared())
     return nullptr;
 
-  return &*RootCEAC;
+  return &*OutlinerState;
 }
 
 Function *Isolate::isolateFunction(const efa::ControlFlowGraph &FM) {
@@ -686,7 +685,7 @@ Function *Isolate::isolateFunction(const efa::ControlFlowGraph &FM) {
                             Binary,
                             *RootF,
                             *Globals,
-                            getSharedRootCEAC());
+                            getSharedOutlinerState());
   efa::OutlinedFunction Outlined = Outliner.outline(Entry, &CallHandler);
 
   handleUnexpectedPCCloned(Outlined);

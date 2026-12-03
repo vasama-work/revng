@@ -76,6 +76,54 @@ public:
   }
 };
 
+/// The part of an Outliner's state that is built from the whole module: the
+/// analysis cache of root and the pool of opaque return-address functions.
+///
+/// Building it costs time proportional to the size of root and of the module,
+/// so several Outliners used one after the other on the same module can share
+/// one instead of each building its own (see Isolate). This is equivalent:
+///
+/// * Outliner::outline only extracts *clones* of root's blocks and never
+///   changes the original ones, which are what the cache describes;
+/// * the pool records the existing opaque return-address functions on
+///   construction, and the ones it creates afterwards. So it holds the same
+///   functions that a new pool, initialized from the module, would find, as
+///   long as no one else creates or deletes them.
+class OutlinerSharedState {
+private:
+  friend class Outliner;
+
+  /// Analysis cache of root's blocks, used by CodeExtractor
+  llvm::CodeExtractorAnalysisCache CEAC;
+
+  OpaqueFunctionsPool<llvm::Type *> OpaqueReturnAddress;
+
+public:
+  explicit OutlinerSharedState(llvm::Module &M) :
+    CEAC(*M.getFunction("root")), OpaqueReturnAddress(&M, false) {
+    using namespace llvm;
+    auto Effects = MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref);
+    OpaqueReturnAddress.setMemoryEffects(Effects);
+    OpaqueReturnAddress.addFnAttribute(Attribute::NoUnwind);
+    OpaqueReturnAddress.addFnAttribute(Attribute::WillReturn);
+    OpaqueReturnAddress.setTags({ &FunctionTags::OpaqueReturnAddressFunction,
+                                  &FunctionTags::UniquedByPrototype });
+    OpaqueReturnAddress
+      .initializeFromReturnType(FunctionTags::OpaqueReturnAddressFunction);
+  }
+
+  OutlinerSharedState(const OutlinerSharedState &) = delete;
+  OutlinerSharedState &operator=(const OutlinerSharedState &) = delete;
+  OutlinerSharedState(OutlinerSharedState &&) = delete;
+  OutlinerSharedState &operator=(OutlinerSharedState &&) = delete;
+
+public:
+  /// The only way CodeExtractor can change root, other than the extracted
+  /// clones, is moving allocas used only by the extracted code. Sharing the
+  /// cache is equivalent only if root has none.
+  bool canBeShared() const { return CEAC.getAllocas().empty(); }
+};
+
 /// This class, given an Oracle, can outline functions from root
 class Outliner {
 private:
@@ -89,16 +137,9 @@ private:
   /// `unexpectedpc` of their caller.
   TemporaryOpaqueFunction UnexpectedPCMarker;
 
-  OpaqueFunctionsPool<llvm::Type *> OpaqueReturnAddress;
-
-  /// Analysis cache of root's blocks, used by CodeExtractor.
-  ///
-  /// Building it visits all of root, so it's built once per Outliner. outline()
-  /// only extracts *clones* of root's blocks and never changes the original
-  /// ones, so the cache stays valid across calls, and several Outliners working
-  /// on the same root can share one (see the constructor taking a cache).
-  std::optional<llvm::CodeExtractorAnalysisCache> OwnedCEAC;
-  const llvm::CodeExtractorAnalysisCache &CEAC;
+  /// Our own state, or a shared one (see OutlinerSharedState)
+  std::optional<OutlinerSharedState> OwnedState;
+  OutlinerSharedState &State;
 
 public:
   Outliner(llvm::Module &M,
@@ -107,39 +148,27 @@ public:
            FunctionSummaryOracle &Oracle) :
     Outliner(M, RootF, Globals, Oracle, nullptr) {}
 
-  // CEAC might refer to OwnedCEAC
+  // State might refer to OwnedState
   Outliner(const Outliner &) = delete;
   Outliner &operator=(const Outliner &) = delete;
   Outliner(Outliner &&) = delete;
   Outliner &operator=(Outliner &&) = delete;
 
-  /// Use \p SharedCEAC, an analysis cache of the root function of \p M, if
-  /// not null, instead of building one. It must outlive this Outliner.
+  /// Use \p SharedState, if not null, instead of building one. It must have
+  /// been built for \p M, must outlive this Outliner, and must be used by one
+  /// Outliner at a time.
   Outliner(llvm::Module &M,
            RootFunction &RootF,
            const CSVGlobals &Globals,
            FunctionSummaryOracle &Oracle,
-           const llvm::CodeExtractorAnalysisCache *SharedCEAC) :
+           OutlinerSharedState *SharedState) :
     M(M),
     RootF(RootF),
     Globals(Globals),
     Oracle(Oracle),
     UnexpectedPCMarker(initializeUnexpectedPCMarker(M)),
-    OpaqueReturnAddress(&M, false),
-    OwnedCEAC(),
-    CEAC(SharedCEAC != nullptr ? *SharedCEAC :
-                                 OwnedCEAC.emplace(*M.getFunction("root"))) {
-
-    using namespace llvm;
-    auto Effects = MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref);
-    OpaqueReturnAddress.setMemoryEffects(Effects);
-    OpaqueReturnAddress.addFnAttribute(Attribute::NoUnwind);
-    OpaqueReturnAddress.addFnAttribute(Attribute::WillReturn);
-    OpaqueReturnAddress.setTags({ &FunctionTags::OpaqueReturnAddressFunction,
-                                  &FunctionTags::UniquedByPrototype });
-    OpaqueReturnAddress
-      .initializeFromReturnType(FunctionTags::OpaqueReturnAddressFunction);
-  }
+    OwnedState(),
+    State(SharedState != nullptr ? *SharedState : OwnedState.emplace(M)) {}
 
 public:
   OutlinedFunction outline(const MetaAddress &EntryAddress,

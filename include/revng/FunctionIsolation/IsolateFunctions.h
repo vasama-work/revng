@@ -7,11 +7,11 @@
 #include <memory>
 
 #include "llvm/Pass.h"
-#include "llvm/Transforms/Utils/CodeExtractor.h"
 
 #include "revng/BasicAnalyses/CSVGlobals.h"
 #include "revng/BasicAnalyses/RootFunction.h"
 #include "revng/EarlyFunctionAnalysis/CollectCFG.h"
+#include "revng/EarlyFunctionAnalysis/Outliner.h"
 #include "revng/Support/IRHelper.h"
 
 /// The function every indirect call is routed through
@@ -38,8 +38,8 @@ private:
   std::optional<RootFunction> RootF;
   std::optional<CSVGlobals> Globals;
 
-  /// Analysis cache of root, shared by the outliners (see getSharedRootCEAC)
-  std::optional<llvm::CodeExtractorAnalysisCache> RootCEAC;
+  /// Shared by the outliners (see getSharedOutlinerState)
+  std::optional<efa::OutlinerSharedState> OutlinerState;
   std::vector<IsolatedFunction> IsolatedFunctions;
 
   /// How many output modules still need the body of each isolated function
@@ -89,7 +89,7 @@ private:
   /// If it has already been isolated, e.g. because it is inlined into more
   /// than one caller, the existing one is returned as is.
   llvm::Function *isolateFunction(const efa::ControlFlowGraph &FM);
-  const llvm::CodeExtractorAnalysisCache *getSharedRootCEAC();
+  efa::OutlinerSharedState *getSharedOutlinerState();
 
   /// Drop the body of \p F if no output module needs it anymore
   void releaseBody(llvm::Function *F);
