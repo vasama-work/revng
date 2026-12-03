@@ -314,12 +314,15 @@ private:
   efa::Outliner Outliner;
 
 public:
+  /// \p RootCEAC, if not null, is an analysis cache of the root function of
+  /// \p M to use instead of building one (see efa::Outliner)
   FunctionOutliner(llvm::Module &M,
                    const model::Binary &Binary,
                    RootFunction &Root,
-                   const CSVGlobals &Globals) :
+                   const CSVGlobals &Globals,
+                   const llvm::CodeExtractorAnalysisCache *RootCEAC) :
     Oracle(FSOracle::importWithoutPrototypes(M, Globals, Binary)),
-    Outliner(M, Root, Globals, Oracle) {}
+    Outliner(M, Root, Globals, Oracle, RootCEAC) {}
 
 public:
   efa::OutlinedFunction outline(MetaAddress Entry,
@@ -642,6 +645,24 @@ Isolate::Isolate(const class Model &Model,
   }
 }
 
+const llvm::CodeExtractorAnalysisCache *Isolate::getSharedRootCEAC() {
+  // Building the analysis cache of root visits all of it: build it once and
+  // share it among the outliners, instead of once per isolated function.
+  //
+  // This is equivalent: efa::Outliner::outline clones the blocks to outline
+  // into root and extracts the clones, so the original blocks of root, which
+  // are what the cache describes, never change. The only change CodeExtractor
+  // can make to the rest of the function is moving allocas that only the
+  // extracted code uses: if root has any, don't share the cache.
+  if (not RootCEAC.has_value())
+    RootCEAC.emplace(*ClonedModule->getFunction("root"));
+
+  if (not RootCEAC->getAllocas().empty())
+    return nullptr;
+
+  return &*RootCEAC;
+}
+
 Function *Isolate::isolateFunction(const efa::ControlFlowGraph &FM) {
   const MetaAddress Entry = FM.Entry();
   revng_assert(Entry.isValid());
@@ -661,7 +682,11 @@ Function *Isolate::isolateFunction(const efa::ControlFlowGraph &FM) {
 
   // Outline the function (later on we'll steal its body and move it into F)
   CallIsolatedFunction CallHandler(*this, FM);
-  FunctionOutliner Outliner(*ClonedModule, Binary, *RootF, *Globals);
+  FunctionOutliner Outliner(*ClonedModule,
+                            Binary,
+                            *RootF,
+                            *Globals,
+                            getSharedRootCEAC());
   efa::OutlinedFunction Outlined = Outliner.outline(Entry, &CallHandler);
 
   handleUnexpectedPCCloned(Outlined);

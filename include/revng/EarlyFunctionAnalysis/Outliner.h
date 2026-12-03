@@ -4,6 +4,8 @@
 // This file is distributed under the MIT License. See LICENSE.md for details.
 //
 
+#include <optional>
+
 #include "llvm/IR/Module.h"
 #include "llvm/Support/ModRef.h"
 #include "llvm/Transforms/Utils/CodeExtractor.h"
@@ -89,20 +91,44 @@ private:
 
   OpaqueFunctionsPool<llvm::Type *> OpaqueReturnAddress;
 
-  llvm::CodeExtractorAnalysisCache CEAC;
+  /// Analysis cache of root's blocks, used by CodeExtractor.
+  ///
+  /// Building it visits all of root, so it's built once per Outliner. outline()
+  /// only extracts *clones* of root's blocks and never changes the original
+  /// ones, so the cache stays valid across calls, and several Outliners working
+  /// on the same root can share one (see the constructor taking a cache).
+  std::optional<llvm::CodeExtractorAnalysisCache> OwnedCEAC;
+  const llvm::CodeExtractorAnalysisCache &CEAC;
 
 public:
   Outliner(llvm::Module &M,
            RootFunction &RootF,
            const CSVGlobals &Globals,
            FunctionSummaryOracle &Oracle) :
+    Outliner(M, RootF, Globals, Oracle, nullptr) {}
+
+  // CEAC might refer to OwnedCEAC
+  Outliner(const Outliner &) = delete;
+  Outliner &operator=(const Outliner &) = delete;
+  Outliner(Outliner &&) = delete;
+  Outliner &operator=(Outliner &&) = delete;
+
+  /// Use \p SharedCEAC, an analysis cache of the root function of \p M, if
+  /// not null, instead of building one. It must outlive this Outliner.
+  Outliner(llvm::Module &M,
+           RootFunction &RootF,
+           const CSVGlobals &Globals,
+           FunctionSummaryOracle &Oracle,
+           const llvm::CodeExtractorAnalysisCache *SharedCEAC) :
     M(M),
     RootF(RootF),
     Globals(Globals),
     Oracle(Oracle),
     UnexpectedPCMarker(initializeUnexpectedPCMarker(M)),
     OpaqueReturnAddress(&M, false),
-    CEAC(*M.getFunction("root")) {
+    OwnedCEAC(),
+    CEAC(SharedCEAC != nullptr ? *SharedCEAC :
+                                 OwnedCEAC.emplace(*M.getFunction("root"))) {
 
     using namespace llvm;
     auto Effects = MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref);
