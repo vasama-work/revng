@@ -213,7 +213,11 @@ private:
   void propagatePrototypes();
 
   /// Propagate prototypes to callers
-  void propagatePrototypesInFunction(model::Function &Function);
+  ///
+  /// \return whether \p Function is a candidate for propagation (i.e., it's
+  ///         made of a single block with a single successor), in which case
+  ///         its name might have changed.
+  bool propagatePrototypesInFunction(model::Function &Function);
 
 private:
   /// Record in \p Inserter the registers whose lowest CSV is in \p CSVs.
@@ -932,9 +936,16 @@ void DetectABI::finalizeModel() {
 }
 
 void DetectABI::propagatePrototypes() {
-  for (model::Function &Function : Binary->Functions()) {
-    propagatePrototypesInFunction(Function);
-  }
+  bool AnyCandidate = false;
+  for (model::Function &Function : Binary->Functions())
+    AnyCandidate |= propagatePrototypesInFunction(Function);
+
+  // Propagating names to wrappers might have introduced collisions.
+  // Note: deduplicating names goes through the whole model, so we do it once
+  // here, rather than after each function.
+  // TODO: should this be done at a higher abstraction level?
+  if (AnyCandidate)
+    model::deduplicateCollidingNames(Binary);
 }
 
 /// Check if any of the CSVs holding \p Portions is in \p WrittenRegisters
@@ -960,7 +971,7 @@ static bool isAnyWritten(llvm::Module &M,
 }
 
 // TODO: is this still necessary after the new EFA?
-void DetectABI::propagatePrototypesInFunction(model::Function &Function) {
+bool DetectABI::propagatePrototypesInFunction(model::Function &Function) {
   const MetaAddress &Entry = Function.Entry();
 
   revng_log(Log, "Trying to propagate prototypes for " << Entry.toString());
@@ -976,14 +987,14 @@ void DetectABI::propagatePrototypesInFunction(model::Function &Function) {
   revng_log(Log, "IsSingleNode: " << IsSingleNode);
 
   if (not IsSingleNode)
-    return;
+    return false;
 
   efa::BasicBlock &Block = *CFG.begin();
   bool HasSingleSuccessor = Block.Successors().size() == 1;
   revng_log(Log, "HasSingleSuccessor: " << HasSingleSuccessor);
 
   if (not HasSingleSuccessor)
-    return;
+    return false;
 
   auto &Successor = *Block.Successors().begin();
   const auto *Call = dyn_cast<efa::CallEdge>(Successor.get());
@@ -1057,8 +1068,7 @@ void DetectABI::propagatePrototypesInFunction(model::Function &Function) {
     }
   }
 
-  // TODO: should this be done at a higher abstraction level?
-  model::deduplicateCollidingNames(Binary);
+  return true;
 }
 
 model::UpcastableType
