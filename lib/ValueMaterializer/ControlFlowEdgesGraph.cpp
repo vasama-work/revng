@@ -3,6 +3,8 @@
 //
 
 #include "llvm/IR/AssemblyAnnotationWriter.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/Support/FormattedStream.h"
 #include "llvm/Support/GraphWriter.h"
 
@@ -26,6 +28,67 @@ void ControlFlowEdgesGraph::dump() const {
 
 using BlockSet = SmallPtrSetImpl<BasicBlock *>;
 
+/// The successors of \p BB that are in \p NodeSet, in successor order and with
+/// repetitions (several cases of a switch can have the same destination), i.e.,
+/// `successors(BB)` filtered by \p NodeSet.
+///
+/// When \p BB ends with a switch with more successors than \p NodeSet has
+/// blocks (e.g., the dispatcher), the blocks of \p NodeSet among them are found
+/// through their uses, rather than by scanning all the successors, unless that
+/// turns out to cost more than the scan.
+static SmallVector<BasicBlock *, 4> successorsInSet(BasicBlock *BB,
+                                                    const BlockSet &NodeSet) {
+  SmallVector<BasicBlock *, 4> Result;
+
+  auto *Switch = dyn_cast_or_null<SwitchInst>(BB->getTerminator());
+  if (Switch != nullptr and Switch->getNumSuccessors() > NodeSet.size()) {
+    // The uses of the blocks of NodeSet as destinations of Switch, as
+    // (successor index, destination)
+    SmallVector<std::pair<unsigned, BasicBlock *>, 4> Destinations;
+    size_t Budget = Switch->getNumSuccessors();
+    bool WithinBudget = true;
+    for (BasicBlock *Candidate : NodeSet) {
+      for (const Use &U : Candidate->uses()) {
+        if (Budget == 0) {
+          WithinBudget = false;
+          break;
+        }
+        --Budget;
+
+        if (U.getUser() == Switch) {
+          // Operand 1 is the default destination, i.e., successor 0, and
+          // operand 2 * I + 3 is the destination of case I, i.e., successor
+          // I + 1: see SwitchInst::getSuccessor
+          unsigned OperandNumber = U.getOperandNo();
+          revng_assert(OperandNumber % 2 == 1);
+          unsigned Index = (OperandNumber - 1) / 2;
+          revng_assert(Switch->getSuccessor(Index) == Candidate);
+          Destinations.emplace_back(Index, Candidate);
+        }
+      }
+
+      if (not WithinBudget)
+        break;
+    }
+
+    if (WithinBudget) {
+      // Each successor index appears once
+      llvm::sort(Destinations, [](const auto &LHS, const auto &RHS) {
+        return LHS.first < RHS.first;
+      });
+      for (const auto &[Index, Destination] : Destinations)
+        Result.push_back(Destination);
+      return Result;
+    }
+  }
+
+  for (BasicBlock *Destination : successors(BB))
+    if (NodeSet.contains(Destination))
+      Result.push_back(Destination);
+
+  return Result;
+}
+
 ControlFlowEdgesGraph
 ControlFlowEdgesGraph::fromNodeSet(const BlockSet &NodeSet) {
   using namespace llvm;
@@ -45,13 +108,11 @@ ControlFlowEdgesGraph::fromNodeSet(const BlockSet &NodeSet) {
     // Get/create node for block
     Node *Source = GetNode(BB);
 
-    for (BasicBlock *Destination : successors(BB)) {
-      if (NodeSet.contains(Destination)) {
-        // Create node representing the edge on the CFG and connect it
-        Node *EdgeNode = Result.addNode(BB, Destination);
-        Source->addSuccessor(EdgeNode);
-        EdgeNode->addSuccessor(GetNode(Destination));
-      }
+    for (BasicBlock *Destination : successorsInSet(BB, NodeSet)) {
+      // Create node representing the edge on the CFG and connect it
+      Node *EdgeNode = Result.addNode(BB, Destination);
+      Source->addSuccessor(EdgeNode);
+      EdgeNode->addSuccessor(GetNode(Destination));
     }
   }
 

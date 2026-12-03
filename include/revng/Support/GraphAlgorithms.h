@@ -5,9 +5,11 @@
 //
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <ranges>
 #include <set>
+#include <type_traits>
 #include <vector>
 
 #include "llvm/ADT/BreadthFirstIterator.h"
@@ -280,6 +282,21 @@ bool hasSuccessor(GraphT Pred, GraphT Succ) {
   return false;
 }
 
+/// Whether \p Node has more than \p Count children in \p GT, when that can be
+/// known in constant time, i.e., when the child iterators of \p GT are random
+/// access. Otherwise, returns false.
+template<class GT>
+bool knownToHaveMoreChildrenThan(typename GT::NodeRef Node, size_t Count) {
+  using Iterator = typename GT::ChildIteratorType;
+  using Category = typename std::iterator_traits<Iterator>::iterator_category;
+  if constexpr (std::is_base_of_v<std::random_access_iterator_tag, Category>) {
+    auto Children = std::distance(GT::child_begin(Node), GT::child_end(Node));
+    return static_cast<size_t>(Children) > Count;
+  } else {
+    return false;
+  }
+}
+
 /// The `findReachableNodes` primitive returns the set of nodes reachable from
 /// the `Source` node, stopping at the `Stop` node.
 /// \param Source The node where the DFS starts from
@@ -378,15 +395,35 @@ nodesBetweenImpl(GraphT Source, GraphT Target) {
     // `ForwardDFSNodes`, which is cheaper and gives us the same result.
     llvm::SmallPtrSet<NodeRef, 16> Reached;
     llvm::SmallVector<NodeRef, 16> Worklist;
+    auto Reach = [&](NodeRef Child) {
+      if (Child != Source and ForwardDFSNodes.contains(Child)
+          and Reached.insert(Child).second) {
+        Worklist.push_back(Child);
+      }
+    };
+
     Reached.insert(Target);
     Worklist.push_back(Target);
     while (not Worklist.empty()) {
       NodeRef Node = Worklist.pop_back_val();
-      for (NodeRef Child :
-           llvm::make_range(BGT::child_begin(Node), BGT::child_end(Node))) {
-        if (Child != Source and ForwardDFSNodes.contains(Child)
-            and Reached.insert(Child).second) {
-          Worklist.push_back(Child);
+      if (knownToHaveMoreChildrenThan<BGT>(Node, ForwardDFSNodes.size())) {
+        // `Node` has more children than `ForwardDFSNodes` has nodes (e.g., it's
+        // a dispatcher), and only the children in `ForwardDFSNodes` matter:
+        // look for those instead. A node is a child of `Node` iff `Node` is one
+        // of its children in the forward direction, and scanning those of all
+        // the nodes in `ForwardDFSNodes` costs at most what the forward visit
+        // did. The order in which nodes are reached doesn't matter, since only
+        // the set `Reached` is used.
+        for (NodeRef Candidate : ForwardDFSNodes) {
+          if (Candidate != Source and not Reached.contains(Candidate)
+              and hasSuccessor<NodeRef, FGT>(Candidate, Node)) {
+            Reach(Candidate);
+          }
+        }
+      } else {
+        for (NodeRef Child :
+             llvm::make_range(BGT::child_begin(Node), BGT::child_end(Node))) {
+          Reach(Child);
         }
       }
     }
