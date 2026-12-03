@@ -25,6 +25,10 @@ private:
   llvm::SmallVector<llvm::Instruction *, 16> Created;
 
 public:
+  /// The functions already in \p M are looked up by name when first needed,
+  /// rather than collected here: an `OpaqueRegisterUser` is created for each
+  /// function outlined by `CFGAnalyzer`, and collecting them means going
+  /// through all the functions of the module.
   OpaqueRegisterUser(llvm::Module *M) :
     M(M), Clobberers(M, false), Writers(M, false), Readers(M, false) {
     using namespace llvm;
@@ -33,19 +37,19 @@ public:
     Clobberers.addFnAttribute(Attribute::NoUnwind);
     Clobberers.addFnAttribute(Attribute::WillReturn);
     Clobberers.setTags({ &FunctionTags::ClobbererFunction });
-    Clobberers.initializeFromName(FunctionTags::ClobbererFunction);
+    Clobberers.initializeLazilyFromName(FunctionTags::ClobbererFunction);
 
     Writers.setMemoryEffects(MemoryEffects::readOnly());
     Writers.addFnAttribute(Attribute::NoUnwind);
     Writers.addFnAttribute(Attribute::WillReturn);
     Writers.setTags({ &FunctionTags::WriterFunction });
-    Writers.initializeFromName(FunctionTags::WriterFunction);
+    Writers.initializeLazilyFromName(FunctionTags::WriterFunction);
 
     Readers.setMemoryEffects(MemoryEffects::inaccessibleMemOnly());
     Readers.addFnAttribute(Attribute::NoUnwind);
     Readers.addFnAttribute(Attribute::WillReturn);
     Readers.setTags({ &FunctionTags::ReaderFunction });
-    Readers.initializeFromName(FunctionTags::ReaderFunction);
+    Readers.initializeLazilyFromName(FunctionTags::ReaderFunction);
   }
 
 public:

@@ -40,6 +40,10 @@ private:
   FunctionTags::TagsSet Tags;
   Factory TheFactory = nullptr;
 
+  /// When set, a function with this tag that's not in the pool yet is looked
+  /// up by name in the module, see `initializeLazilyFromName`
+  const FunctionTags::Tag *LazyTag = nullptr;
+
 public:
   OpaqueFunctionsPool(llvm::Module *M,
                       bool PurgeOnDestruction,
@@ -97,6 +101,8 @@ public:
     auto It = Pool.find(Key);
     if (It != Pool.end()) {
       F = It->second;
+    } else if ((F = lookUpLazily(Key)) != nullptr) {
+      Pool.insert(It, { Key, F });
     } else {
       F = &TheFactory(M, Key);
 
@@ -121,6 +127,8 @@ public:
     auto It = Pool.find(Key);
     if (It != Pool.end()) {
       F = It->second;
+    } else if ((F = lookUpLazily(Key)) != nullptr) {
+      Pool.insert(It, { Key, F });
     } else {
       F = Function::Create(FT, GlobalValue::ExternalLinkage, Name, M);
       F->setAttributes(AttributeSets);
@@ -179,6 +187,32 @@ public:
   {
     for (llvm::Function &F : TheTag.functions(M))
       record(F.getName().str(), &F);
+  }
+
+  /// Like `initializeFromName`, but rather than going through all the functions
+  /// of the module now, look each one up by name, in the module's symbol table,
+  /// when it's first requested. The keys must be function names.
+  ///
+  /// This gives the same functions as `initializeFromName` as long as no one
+  /// else creates, renames or erases functions with \p TheTag while the pool is
+  /// in use, and it costs nothing when the pool isn't used. Iterating the pool
+  /// only shows the functions requested so far.
+  void initializeLazilyFromName(const FunctionTags::Tag &TheTag)
+    requires std::is_same_v<KeyT, std::string>
+  {
+    LazyTag = &TheTag;
+  }
+
+private:
+  llvm::Function *lookUpLazily(const KeyT &Key) const {
+    if constexpr (std::is_same_v<KeyT, std::string>) {
+      if (LazyTag != nullptr)
+        if (llvm::Function *F = M->getFunction(Key))
+          if (LazyTag->isTagOf(F))
+            return F;
+    }
+
+    return nullptr;
   }
 };
 
