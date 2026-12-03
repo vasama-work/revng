@@ -1519,6 +1519,17 @@ cloneFiltered(llvm::Module &Module,
 std::unique_ptr<llvm::Module>
 cloneFiltered(llvm::Module &Module, std::set<const llvm::Function *> &ToClone);
 
+/// Like cloneFiltered, but only considers the global values in \p Globals,
+/// with the action to apply to each of them: the other global values of
+/// \p Module are omitted without being visited. For each kind of global value,
+/// \p Globals must list them in the order they have in \p Module (see
+/// llvm::CloneModuleSubset). The cost depends on \p Globals and on what is
+/// cloned, not on the size of \p Module.
+std::unique_ptr<llvm::Module>
+cloneSubset(llvm::Module &Module,
+            llvm::ArrayRef<
+              std::pair<const llvm::GlobalValue *, llvm::CloneAction>> Globals);
+
 /// Serialize a module to bitcode, this is preferable over
 /// llvm::WriteBitcodeToFile as it does not create a redundant temporary buffer
 void writeBitcode(const llvm::Module &Module,

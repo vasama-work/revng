@@ -720,7 +720,11 @@ struct FunctionsMetadata {
     M.eraseNamedMetadata(M.getNamedMetadata(MetadataName));
   }
 
-  static void backup(llvm::Module &M) {
+  static void backup(llvm::Module &M) { backup(M, M.functions()); }
+
+  /// Back up the metadata of \p Functions only, functions of \p M
+  template<typename RangeT>
+  static void backup(llvm::Module &M, const RangeT &Functions) {
     using namespace llvm;
 
     LLVMContext &Context = M.getContext();
@@ -733,7 +737,7 @@ struct FunctionsMetadata {
     SmallVector<StringRef> MDKindNames;
     M.getMDKindNames(MDKindNames);
 
-    for (Function &F : M) {
+    for (const Function &F : Functions) {
       // Ignore unnamed functions
       if (F.getName().empty())
         continue;
@@ -830,6 +834,32 @@ cloneFiltered(llvm::Module &Module,
 
   revng::verify(&Module);
   auto Cloned = llvm::CloneModule(Module, Map, Action);
+
+  FunctionsMetadata::restore(*Cloned.get());
+  FunctionsMetadata::dropBackup(Module);
+  FunctionsMetadata::dropBackup(*Cloned.get());
+
+  return Cloned;
+}
+
+std::unique_ptr<llvm::Module>
+cloneSubset(llvm::Module &Module,
+            llvm::ArrayRef<std::pair<const llvm::GlobalValue *,
+                                     llvm::CloneAction>> Globals) {
+  llvm::ValueToValueMapTy Map;
+
+  // `restore` only applies the backup to the functions that are in the clone,
+  // i.e., the functions in Globals that are not omitted: back up those only,
+  // in the same order as `backup(Module)` would.
+  llvm::SmallVector<const llvm::Function *, 16> Functions;
+  for (const auto &[GV, Action] : Globals)
+    if (Action != llvm::CloneAction::Omit)
+      if (auto *F = llvm::dyn_cast<llvm::Function>(GV))
+        Functions.push_back(F);
+  FunctionsMetadata::backup(Module, llvm::make_pointee_range(Functions));
+
+  revng::verify(&Module);
+  auto Cloned = llvm::CloneModuleSubset(Module, Map, Globals);
 
   FunctionsMetadata::restore(*Cloned.get());
   FunctionsMetadata::dropBackup(Module);
