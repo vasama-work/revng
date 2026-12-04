@@ -355,6 +355,15 @@ canPushThrough(const LayoutTypeSystemNode *Parent,
   };
 }
 
+// Returns true if the edges *AIt and *BIt cover the same range: same offset
+// expression and same field size. canPushThrough can't order two such edges.
+static bool haveSameRange(const NeighborIterator &AIt,
+                          const NeighborIterator &BIt) {
+  return AIt->second->getOffsetExpr() == BIt->second->getOffsetExpr()
+         and getFieldSize(AIt->first, AIt->second)
+               == getFieldSize(BIt->first, BIt->second);
+}
+
 // Helper ordering for NeighborIterators. We need it here because we need to use
 // such iterators and keys in associative containers.
 // Notice that this might have undefined behaviour if dereferencing either LHS
@@ -647,7 +656,22 @@ bool ArrangeAccessesHierarchically::runOnTypeSystem(LayoutTypeSystem &TS) {
         // itelf from ChildrenHierarchy, since it's not a root anymore.
         ARootNext = std::next(ARootIt);
         if (not ContainsA.empty()) {
+          // Several edges containing A can cover the same range: they're
+          // different nodes at the same offset, with the same size, and
+          // canPushThrough can't order them, so they all stay roots. Pushing A
+          // and its contents through each of them copied them into each, and
+          // each copy was pushed down again at the next level: on large
+          // binaries, with equal-range siblings at many levels, the number of
+          // edges grew exponentially. So A is pushed only through the first of
+          // the edges with the same range.
+          llvm::SmallVector<NeighborIterator> PushedThrough;
           for (NeighborIterator LargerThanA : ContainsA) {
+            const auto HasSameRange = [&LargerThanA](NeighborIterator Other) {
+              return haveSameRange(Other, LargerThanA);
+            };
+            if (llvm::any_of(PushedThrough, HasSameRange))
+              continue;
+            PushedThrough.push_back(LargerThanA);
 
             // If A needs to be pushed through LargerThanA, and all things that
             // were previously pushed pushed through A can now be pushed through
