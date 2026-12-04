@@ -89,9 +89,14 @@ static bool isFixedChild(const LayoutTypeSystemNode *Parent,
   // If there's a strided edge going to Child, then Child is fixed.
   // If Child has another Parent that is different from Parent, then it's
   // fixed
-  if (Child->NonScalar or isLeaf(Child) or hasPointerChild(Child)
+  //
+  // The conditions are checked from the cheapest: looking for a pointer edge
+  // or a strided edge can walk all the edges of Child, and a child with many
+  // edges is typically shared by many parents, each of which asks about it.
+  // Having another parent is usually told by the first incoming edge.
+  if (Child->NonScalar or isLeaf(Child) or hasAnotherParent(Child, Parent)
       or hasPointerParent(Child) or hasStridedParent(Child)
-      or hasAnotherParent(Child, Parent)) {
+      or hasPointerChild(Child)) {
     return true;
   }
 
