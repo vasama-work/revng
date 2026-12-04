@@ -114,13 +114,29 @@ class Pipe(ABC):
         # List of empty requests, one per argument
         result = [ObjectSet(decl.container_type.kind, set()) for decl in self.arguments]
 
-        # Cross-contaminate inputs and outputs
+        # Only the requests on the containers this pipe writes are for objects
+        # it produces. A request on a container it only reads is for objects
+        # that pass through it unchanged: it says nothing about what the pipe
+        # has to compute. Letting it reach the other containers would, e.g.,
+        # turn a request for the root object of a read-only container into a
+        # request for all of its children in a container the pipe modifies.
+        produced = [
+            object_list
+            for decl, object_list in zip(self.arguments, requests)
+            if decl.access != TaskArgumentAccess.READ
+        ]
+
         for idx, decl in enumerate(self.arguments):
             # We must fill the readable containers
             if decl.access == TaskArgumentAccess.WRITE:
                 continue
 
-            for object_list in requests:
+            # Forward backward the requests on read-only containers
+            if decl.access == TaskArgumentAccess.READ:
+                result[idx].update(requests[idx])
+
+            # Cross-contaminate inputs and outputs
+            for object_list in produced:
                 result[idx].update(
                     model.move_to_kind(
                         object_list,
