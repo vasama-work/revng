@@ -50,6 +50,17 @@ ScalarTypes:
   - Kind: Integer
     Size: 8
     AlignedAt: 4
+  # Register-sized generics (`xmm`, `ymm`, `zmm`): no C type has these sizes
+  # here, so they align like the widest integer.
+  - Kind: Integer
+    Size: 16
+    AlignedAt: 4
+  - Kind: Integer
+    Size: 32
+    AlignedAt: 4
+  - Kind: Integer
+    Size: 64
+    AlignedAt: 4
   - Kind: FloatingPoint
     Size: 4 # IEEE Binary32
   - Kind: FloatingPoint
