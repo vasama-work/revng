@@ -6,6 +6,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "llvm/ADT/DenseMapInfo.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/GraphTraits.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/STLExtras.h"
@@ -36,10 +38,81 @@ static bool sizeGreater(const LTSN *LHS, const LTSN *RHS) {
   return LHS->Size > RHS->Size;
 }
 
+using NodeSetT = llvm::DenseSet<GraphNodeT>;
+
+/// A node of the graph NodeT, in a view of it that hides the nodes in
+/// Visited: no edge to them is followed.
+template<typename NodeT>
+struct UnvisitedViewNode {
+  GraphNodeT Node;
+  const NodeSetT *Visited;
+
+  bool operator==(const UnvisitedViewNode &Other) const {
+    return Node == Other.Node;
+  }
+};
+
+} // end namespace dla
+
+template<typename NodeT>
+struct llvm::DenseMapInfo<dla::UnvisitedViewNode<NodeT>> {
+  using T = dla::UnvisitedViewNode<NodeT>;
+  using Base = llvm::DenseMapInfo<dla::GraphNodeT>;
+  static T getEmptyKey() { return { Base::getEmptyKey(), nullptr }; }
+  static T getTombstoneKey() { return { Base::getTombstoneKey(), nullptr }; }
+  static unsigned getHashValue(const T &V) {
+    return Base::getHashValue(V.Node);
+  }
+  static bool isEqual(const T &LHS, const T &RHS) {
+    return LHS.Node == RHS.Node;
+  }
+};
+
+template<typename NodeT>
+struct llvm::GraphTraits<dla::UnvisitedViewNode<NodeT>> {
+  using NodeRef = dla::UnvisitedViewNode<NodeT>;
+  using BaseGT = llvm::GraphTraits<NodeT>;
+
+  struct NotVisited {
+    const dla::NodeSetT *Visited;
+    bool operator()(dla::GraphNodeT N) const {
+      return not Visited->contains(N);
+    }
+  };
+
+  struct Wrap {
+    const dla::NodeSetT *Visited;
+    NodeRef operator()(dla::GraphNodeT N) const { return { N, Visited }; }
+  };
+
+  using FilteredIt = llvm::filter_iterator<typename BaseGT::ChildIteratorType,
+                                           NotVisited>;
+  using ChildIteratorType = llvm::mapped_iterator<FilteredIt, Wrap>;
+
+  static NodeRef getEntryNode(NodeRef N) { return N; }
+
+  static auto children(NodeRef N) {
+    return llvm::make_filter_range(llvm::make_range(BaseGT::child_begin(N.Node),
+                                                    BaseGT::child_end(N.Node)),
+                                   NotVisited{ N.Visited });
+  }
+
+  static ChildIteratorType child_begin(NodeRef N) {
+    return ChildIteratorType(children(N).begin(), Wrap{ N.Visited });
+  }
+
+  static ChildIteratorType child_end(NodeRef N) {
+    return ChildIteratorType(children(N).end(), Wrap{ N.Visited });
+  }
+};
+
+namespace dla {
+
 template<typename NodeT>
 static bool collapseSCCs(LayoutTypeSystem &TS) {
 
-  std::set<GraphNodeT> VisitedNodes;
+  // The nodes whose SCC has been found.
+  NodeSetT VisitedNodes;
 
   using scc_t = std::vector<GraphNodeT>;
   llvm::SmallVector<scc_t, 0> ToCollapse;
@@ -54,13 +127,29 @@ static bool collapseSCCs(LayoutTypeSystem &TS) {
       continue;
     }
 
-    llvm::scc_iterator<NodeT> I = llvm::scc_begin(NodeT(Node));
-    llvm::scc_iterator<NodeT> E = llvm::scc_end(NodeT(Node));
-    for (const auto &SCC : llvm::make_range(I, E)) {
-      revng_assert(not SCC.empty());
-      if (VisitedNodes.contains(SCC[0]))
-        continue;
-      VisitedNodes.insert(SCC.begin(), SCC.end());
+    // Each traversal starts from a node not visited yet, in a view of the
+    // graph without the nodes visited by the previous traversals. Their SCCs
+    // have all been found, and they only reach nodes that have been visited,
+    // so they can't be part of a loop through a node not visited yet: hiding
+    // them only spares walking through them again, which on large graphs, with
+    // many entries into large subgraphs, is quadratic. The DFS among the other
+    // nodes is the same, so the same SCCs are found, in the same order, with
+    // their nodes in the same order.
+    //
+    // The nodes visited by this traversal are hidden only once it's over, so
+    // the view doesn't change during the traversal.
+    using ViewNodeT = UnvisitedViewNode<NodeT>;
+    llvm::SmallVector<GraphNodeT, 0> VisitedNow;
+    ViewNodeT Start{ Node, &VisitedNodes };
+    for (const auto &ViewSCC :
+         llvm::make_range(llvm::scc_begin(Start), llvm::scc_end(Start))) {
+      revng_assert(not ViewSCC.empty());
+      scc_t SCC;
+      SCC.reserve(ViewSCC.size());
+      for (const ViewNodeT &N : ViewSCC)
+        SCC.push_back(N.Node);
+      revng_assert(not VisitedNodes.contains(SCC[0]));
+      VisitedNow.append(SCC.begin(), SCC.end());
 
       if (LogVerbose.isEnabled()) {
         revng_log(LogVerbose, "# SCC has " << SCC.size() << " elements:");
@@ -74,8 +163,9 @@ static bool collapseSCCs(LayoutTypeSystem &TS) {
       // that compose it as EqualityVisitedNodes, and we then add the SCC to the
       // set of SCC ToCollapse.
       if (SCC.size() > 1)
-        ToCollapse.push_back(SCC);
+        ToCollapse.push_back(std::move(SCC));
     }
+    VisitedNodes.insert(VisitedNow.begin(), VisitedNow.end());
   }
   revng_log(LogVerbose, "## Collapsing " << ToCollapse.size() << " SCCs");
 
