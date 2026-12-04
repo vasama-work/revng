@@ -2,6 +2,7 @@
 // This file is distributed under the MIT License. See LICENSE.md for details.
 //
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -19,8 +20,19 @@ using namespace llvm;
 static Logger Log("dla-collapse-single-child");
 
 namespace dla {
-bool CollapseSingleChild::collapseSingle(LayoutTypeSystem &TS,
-                                         LayoutTypeSystemNode *Node) {
+/// Implementation of `CollapseSingleChild::collapseSingle`.
+///
+/// If \p Survivors is null, \p Node always survives the merges, as callers of
+/// `collapseSingle` expect. Otherwise, when merging a child at offset 0 that
+/// has more edges than \p Node, \p Node is merged into the child instead:
+/// moving a node's edges is what costs, and a node with many predecessors, each
+/// having it as its single child, would otherwise be merged into each of them
+/// in turn, moving all the remaining ones every time (quadratic). The merged
+/// node is the same, only its ID differs: \p Node is updated to the survivor,
+/// and the survivor's ID is added to \p Survivors.
+static bool collapseSingleImpl(LayoutTypeSystem &TS,
+                               LayoutTypeSystemNode *&Node,
+                               llvm::DenseSet<uint64_t> *Survivors) {
   LoggerIndent Indent{ Log };
   bool Changed = false;
 
@@ -61,9 +73,18 @@ bool CollapseSingleChild::collapseSingle(LayoutTypeSystem &TS,
         break;
       }
 
-      revng_log(Log, "Collapsing " << Child->ID << " into " << Node->ID);
-
-      TS.mergeNodes({ /*Into=*/Node, /*From=*/Child });
+      auto Degree = [](const LTSN *N) {
+        return N->Predecessors.size() + N->Successors.size();
+      };
+      if (Survivors != nullptr and Degree(Child) > Degree(Node)) {
+        revng_log(Log, "Collapsing " << Node->ID << " into " << Child->ID);
+        TS.mergeNodes({ /*Into=*/Child, /*From=*/Node });
+        Node = Child;
+        Survivors->insert(Node->ID);
+      } else {
+        revng_log(Log, "Collapsing " << Child->ID << " into " << Node->ID);
+        TS.mergeNodes({ /*Into=*/Node, /*From=*/Child });
+      }
 
       Changed = true;
       Merged = true;
@@ -116,14 +137,31 @@ bool CollapseSingleChild::collapseSingle(LayoutTypeSystem &TS,
   return Changed;
 }
 
+bool CollapseSingleChild::collapseSingle(LayoutTypeSystem &TS,
+                                         LayoutTypeSystemNode *Node) {
+  return collapseSingleImpl(TS, Node, nullptr);
+}
+
 bool CollapseSingleChild::runOnTypeSystem(LayoutTypeSystem &TS) {
   bool Changed = false;
   if (VerifyLog.isEnabled())
     revng_assert(TS.verifyDAG());
 
-  for (LTSN *Node : llvm::nodes(&TS)) {
-    revng_log(Log, "Analyzing Node: " << Node->ID);
-    Changed |= collapseSingle(TS, Node);
+  // Visit the nodes in ID order, as the nodes present at each point: the node
+  // being visited can be merged into one of its children and deleted, so we
+  // keep track of the next one by ID rather than through an iterator. A node
+  // that survived a merge while visiting another node is not visited again, as
+  // when the visited node is always the survivor.
+  llvm::DenseSet<uint64_t> Survivors;
+  auto Layouts = TS.getLayoutsRange();
+  LTSN *Node = Layouts.empty() ? nullptr : *Layouts.begin();
+  while (Node != nullptr) {
+    uint64_t NodeID = Node->ID;
+    if (not Survivors.contains(NodeID)) {
+      revng_log(Log, "Analyzing Node: " << NodeID);
+      Changed |= collapseSingleImpl(TS, Node, &Survivors);
+    }
+    Node = TS.getNodeAfter(NodeID);
   }
 
   if (VerifyLog.isEnabled())

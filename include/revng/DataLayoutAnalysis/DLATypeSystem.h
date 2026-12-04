@@ -377,6 +377,13 @@ public:
     return llvm::make_range(Layouts.begin(), Layouts.end());
   }
 
+  /// The node with the smallest ID greater than \p ID, if any
+  LayoutTypeSystemNode *getNodeAfter(uint64_t ID) const {
+    LayoutTypeSystemNode Probe(ID);
+    auto It = Layouts.upper_bound(&Probe);
+    return It == Layouts.end() ? nullptr : *It;
+  }
+
 public:
   void mergeNodes(llvm::ArrayRef<LayoutTypeSystemNode *> ToMerge);
 
