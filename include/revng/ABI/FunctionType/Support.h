@@ -5,6 +5,7 @@
 //
 
 #include <concepts>
+#include <map>
 
 #include "llvm/Support/MathExtras.h"
 
@@ -41,6 +42,35 @@ inline void replaceTypeDefinition(const model::TypeDefinition::Key &O,
                                   const model::Type &N,
                                   TupleTree<model::Binary> &B) {
   return replaceTypeDefinition(O, llvm::cast<model::DefinedType>(N), B);
+}
+
+/// Replace all the references to each type definition in \p Replacements with
+/// references to the corresponding new type, then erase the old type
+/// definitions.
+///
+/// This is `replaceTypeDefinition` (plus the erasure) for many types at once:
+/// a single visit of the model and a single pass over the type definitions,
+/// rather than one of each per type.
+inline void
+replaceTypeDefinitions(const std::map<model::TypeDefinition::Key,
+                                      model::TypeDefinitionReference>
+                         &Replacements,
+                       TupleTree<model::Binary> &Binary) {
+  if (Replacements.empty())
+    return;
+
+  // References compare by path, and the path of a reference to a type
+  // definition ends with its key: so this matches exactly the references that
+  // resolve to each old type, as `replaceTypeDefinition` does.
+  using Reference = model::TypeDefinitionReference;
+  std::map<Reference, Reference> ByReference;
+  for (const auto &[OldKey, New] : Replacements)
+    ByReference.emplace(Binary->getTypeDefinitionReference(OldKey), New);
+  Binary.replaceReferences(ByReference);
+
+  Binary->TypeDefinitions().erase_if([&Replacements](const auto &Definition) {
+    return Replacements.contains(Definition->key());
+  });
 }
 
 /// Filters a list of upcastable types.

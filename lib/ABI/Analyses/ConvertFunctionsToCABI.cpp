@@ -2,6 +2,8 @@
 // This file is distributed under the MIT License. See LICENSE.md for details.
 //
 
+#include <map>
+
 #include "revng/ABI/Analyses/ConvertFunctionsToCABI.h"
 #include "revng/ABI/FunctionType/Conversion.h"
 #include "revng/ABI/FunctionType/Support.h"
@@ -112,12 +114,21 @@ static void convertFunctionsToCABI(TupleTree<model::Binary> &Model,
     }
   };
 
-  // And convert them.
+  // And convert them. The references to the converted types are redirected to
+  // the new ones, and the converted types erased, all at once at the end:
+  // doing it after each conversion would visit the whole model once per
+  // function.
+  namespace FT = abi::FunctionType;
+  std::map<model::TypeDefinition::Key, model::TypeDefinitionReference>
+    Replacements;
   for (model::RawFunctionDefinition *Old : ToConvert) {
     LogFunctionName(Old->key());
 
-    namespace FT = abi::FunctionType;
-    if (auto New = FT::tryConvertToCABI(*Old, Model, ABI, SoftDeductions)) {
+    using FT::tryMakeCABIFunctionDefinition;
+    if (auto New = tryMakeCABIFunctionDefinition(*Old,
+                                                 Model,
+                                                 ABI,
+                                                 SoftDeductions)) {
       // If the conversion succeeds, make sure the returned type is valid,
       revng_assert(!New->isEmpty());
 
@@ -126,6 +137,9 @@ static void convertFunctionsToCABI(TupleTree<model::Binary> &Model,
         New->get()->verify(true);
 
       revng_log(Log, "Function Conversion Successful: " << toString(*New));
+
+      const auto &NewType = llvm::cast<model::DefinedType>(**New);
+      Replacements.emplace(Old->key(), NewType.Definition());
     } else {
       // Do nothing if the conversion failed (the model is not modified).
       // `RawFunctionDefinition` is still used for those functions.
@@ -133,6 +147,8 @@ static void convertFunctionsToCABI(TupleTree<model::Binary> &Model,
       revng_log(Log, "Function Conversion Failed.");
     }
   }
+
+  FT::replaceTypeDefinitions(Replacements, Model);
 
   // Don't forget to clean up any possible remainders of removed types.
   purgeUnnamedAndUnreachableTypes(Model);

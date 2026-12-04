@@ -217,10 +217,10 @@ private:
 };
 
 std::optional<model::UpcastableType>
-tryConvertToCABI(const model::RawFunctionDefinition &FunctionType,
-                 TupleTree<model::Binary> &Binary,
-                 std::optional<model::ABI::Values> MaybeABI,
-                 bool UseSoftRegisterStateDeductions) {
+tryMakeCABIFunctionDefinition(const model::RawFunctionDefinition &FunctionType,
+                              TupleTree<model::Binary> &Binary,
+                              std::optional<model::ABI::Values> MaybeABI,
+                              bool UseSoftRegisterStateDeductions) {
   if (!MaybeABI.has_value())
     MaybeABI = Binary->DefaultABI();
 
@@ -276,14 +276,29 @@ tryConvertToCABI(const model::RawFunctionDefinition &FunctionType,
     }
   }
 
+  return std::move(Type);
+}
+
+std::optional<model::UpcastableType>
+tryConvertToCABI(const model::RawFunctionDefinition &FunctionType,
+                 TupleTree<model::Binary> &Binary,
+                 std::optional<model::ABI::Values> MaybeABI,
+                 bool UseSoftRegisterStateDeductions) {
+  auto Type = tryMakeCABIFunctionDefinition(FunctionType,
+                                            Binary,
+                                            MaybeABI,
+                                            UseSoftRegisterStateDeductions);
+  if (not Type.has_value())
+    return std::nullopt;
+
   // To finish up the conversion, remove all the references to the old type by
   // carefully replacing them with references to the new one.
-  replaceTypeDefinition(FunctionType.key(), *Type, Binary);
+  replaceTypeDefinition(FunctionType.key(), **Type, Binary);
 
   // And don't forget to remove the old type.
   Binary->TypeDefinitions().erase(FunctionType.key());
 
-  return std::move(Type);
+  return Type;
 }
 
 using TCC = ToCABIConverter;
