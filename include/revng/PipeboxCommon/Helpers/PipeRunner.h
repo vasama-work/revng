@@ -27,11 +27,16 @@ inline PipeOutput runPipe(T &Pipe,
   revng_assert(Incoming.size() == Traits::ContainerCount);
   revng_assert(Outgoing.size() == Traits::ContainerCount);
 
+  // Hand the pipe its objects in a fixed order, whatever the source of the
+  // request
+  Request SortedIncoming = sortedRequest(Incoming);
+  Request SortedOutgoing = sortedRequest(Outgoing);
+
   using CT = Traits::ContainerTypes;
   return compile_time::callWithIndexSequence<CT>([&]<size_t... I>() {
     return Pipe.run(TheModel,
-                    Incoming,
-                    Outgoing,
+                    SortedIncoming,
+                    SortedOutgoing,
                     Configuration,
                     std::get<I>(Containers)...);
   });

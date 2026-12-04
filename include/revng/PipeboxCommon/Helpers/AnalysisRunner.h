@@ -27,10 +27,14 @@ inline llvm::Error runAnalysis(T &Analysis,
   using Traits = AnalysisRunTraits<T>;
   revng_assert(Incoming.size() == Traits::ContainerCount);
 
+  // Hand the analysis its objects in a fixed order, whatever the source of
+  // the request
+  Request SortedIncoming = sortedRequest(Incoming);
+
   using CT = Traits::ContainerTypes;
   return compile_time::callWithIndexSequence<CT>([&]<size_t... I>() {
     return Analysis.run(TheModel,
-                        Incoming,
+                        SortedIncoming,
                         Configuration,
                         std::get<I>(Containers)...);
   });

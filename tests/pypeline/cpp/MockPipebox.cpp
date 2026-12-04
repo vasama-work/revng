@@ -13,3 +13,4 @@ static RegisterPipe<CreateEntryPipe> Y2;
 static RegisterPipe<AppendFooPipe2> Y3;
 static RegisterAnalysis<AppendFooLibAnalysis> Z;
 static RegisterAnalysis<AppendFooLibAnalysis2> Z2;
+static RegisterAnalysis<RecordOrderAnalysis> Z3;

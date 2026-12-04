@@ -176,3 +176,24 @@ llvm::Error AppendFooLibAnalysis2::run(Model &TheModel,
 
   return llvm::Error::success();
 }
+
+//
+// RecordOrderAnalysis
+//
+
+llvm::Error RecordOrderAnalysis::run(Model &TheModel,
+                                     const revng::pypeline::Request &Incoming,
+                                     llvm::StringRef Configuration,
+                                     StringContainer &Container) {
+  revng_assert(Incoming.size() == 1);
+
+  std::string Order;
+  for (const ObjectID *Object : Incoming[0]) {
+    if (not Order.empty())
+      Order += ",";
+    Order += Object->serialize();
+  }
+  TheModel.get()->ImportedLibraries().insert(Order);
+
+  return llvm::Error::success();
+}

@@ -125,6 +125,30 @@ def check_pipeline():
     assert "foo.so" in yaml_model["ImportedLibraries"]
 
 
+def check_request_order():
+    """Analyses see the requested objects sorted, whatever the iteration order
+    of the `set` that holds them on the Python side"""
+
+    model = get_singleton(Model)()
+    objectid_cls = get_singleton(ObjectID)
+    objects = [
+        objectid_cls.deserialize(f"/function/0x{0x400000 + 0x20 * i:x}:Code_x86_64")
+        for i in range(64)
+    ]
+    object_set = ObjectSet.from_list(objects)
+    # Without this, the check below would pass even if nothing sorted
+    assert list(object_set) != objects, "the set iterates in sorted order: pick other objects"
+
+    StringContainer = get_registry(Container)["StringContainer"]  # noqa: N806
+    RecordOrderAnalysis = get_registry(Analysis)["RecordOrderAnalysis"]  # noqa: N806
+    RecordOrderAnalysis().run(
+        model=model, containers=[StringContainer()], incoming=[object_set], configuration=""
+    )
+
+    yaml_model = yaml.safe_load(bytes(model.serialize()))
+    assert yaml_model["ImportedLibraries"] == [",".join(o.serialize() for o in objects)]
+
+
 def check_simple_pipeline():
     StringContainer = get_registry(Container)["StringContainer"]  # noqa: N806
     AppendFooPipe = get_registry(Pipe)["AppendFooPipe"]  # noqa: N806
@@ -211,6 +235,7 @@ def main():
     initialize_pypeline()
     check_names(ext)
     check_pipeline()
+    check_request_order()
     check_simple_pipeline()
 
 

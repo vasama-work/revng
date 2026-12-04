@@ -129,3 +129,15 @@ public:
                   llvm::StringRef Configuration,
                   RootStringContainer &Container);
 };
+
+/// Records the order in which it is handed the requested objects: adds to the
+/// model one imported library, named after the objects, comma-separated.
+class RecordOrderAnalysis {
+public:
+  static constexpr llvm::StringRef Name = "RecordOrderAnalysis";
+
+  llvm::Error run(Model &TheModel,
+                  const revng::pypeline::Request &Incoming,
+                  llvm::StringRef Configuration,
+                  StringContainer &Container);
+};

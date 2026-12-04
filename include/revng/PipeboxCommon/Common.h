@@ -7,16 +7,38 @@
 #include <vector>
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
+#include "revng/ADT/Ordering.h"
 #include "revng/PipeboxCommon/ObjectID.h"
 
 namespace revng::pypeline {
 
 /// Type used for both incoming and outgoing requests
-/// Each index maps to the i-th container passed to the 'run' function
+/// Each index maps to the i-th container passed to the 'run' function.
+/// The objects of a container form a set: the order in which they are listed
+/// carries no meaning (see `sortedRequest`).
 using Request = std::vector<std::vector<const ObjectID *>>;
+
+/// Returns \p Unordered with the objects of each container sorted by
+/// `ObjectID`.
+///
+/// A request reaches the runners in whatever order its source had: from
+/// Python, the iteration order of a `set` (i.e., its hash table's), from the
+/// command line, the order the objects were listed in. Pipes and analyses
+/// that visit the requested objects in order (e.g., the data layout analysis,
+/// whose result depends on the order it sees functions in) would then produce
+/// output depending on that order. The runners sort requests so that the
+/// order is a property of the objects alone.
+inline Request sortedRequest(const Request &Unordered) {
+  Request Result = Unordered;
+  for (std::vector<const ObjectID *> &Objects : Result)
+    llvm::sort(Objects, PointeeLess<ObjectID>());
+  return Result;
+}
+
 /// Type representing a path in the model, returned in a set when an analysis
 /// runs
 using ModelPath = std::string;
