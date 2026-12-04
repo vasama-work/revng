@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <deque>
 #include <iterator>
 #include <unordered_map>
 #include <utility>
@@ -525,24 +526,43 @@ bool ArrangeAccessesHierarchically::runOnTypeSystem(LayoutTypeSystem &TS) {
           ToAnalyze.erase(A);
       }
 
-      // Represents an edge iterator pointing to an instance edge, along with an
-      // OffsetExpression that is not the one currently attached to the instance
-      // edge, but that it is used to move the edge around.
-      struct EdgeWithOffset {
-        NeighborIterator Edge;
-        OffsetExpression FinalOE;
+      // The edges that can be pushed through an edge, in order. Each item is
+      // either a single edge or, if Included is set, all the edges that can be
+      // pushed through Edge (Included is its list), followed by Edge itself.
+      //
+      // When an edge A turns out to be contained in other edges, everything
+      // pushed through A can be pushed through each of them. Copying A's list
+      // into theirs, which may in turn be copied into others, makes the lists
+      // grow with the number of paths of containment, exponentially with the
+      // nesting depth. Instead, their lists refer to A's list: A is never a
+      // root again after that, so its list doesn't change anymore.
+      //
+      // The edges of a list are then enumerated once per root (see
+      // flattenPushedEdges below), without duplicates, in order of first
+      // occurrence. That's exactly the effective sequence of pushes of the
+      // copies: the offset of an edge E pushed through Through is always
+      // computeOffsetAfterPush(E, Through), so the copies of an edge in a list
+      // were identical, and repeating an identical push is a no-op.
+      struct PushedEdges {
+        struct Item {
+          NeighborIterator Edge;
+          const PushedEdges *Included = nullptr;
+        };
+        llvm::SmallVector<Item> Items;
       };
+
+      // Owns the lists, which must outlive their entries in ChildrenHierarchy
+      // since other lists refer to them.
+      std::deque<PushedEdges> PushedEdgesStorage;
 
       revng_log(Log, "Initialize ChildrenHierarchy");
       // A map whose key is an edge iterator representing an instance edge, and
-      // the mapped type is a vector of other edges that can be pushed through
-      // the key, along the updated offsets that they will have after pushing
-      // them through it.
+      // the mapped type is the list of other edges that can be pushed through
+      // the key.
       // In particular, we only keep in this map the neighbor iterator that are
       // the roots of the hierarchy of instance edges, i.e. the instance edges
       // that cannot be pushed through any other edge.
-      std::map<NeighborIterator, llvm::SmallVector<EdgeWithOffset>>
-        ChildrenHierarchy;
+      std::map<NeighborIterator, PushedEdges *> ChildrenHierarchy;
 
       using GT = llvm::GraphTraits<LayoutTypeSystemNode *>;
 
@@ -554,7 +574,7 @@ bool ArrangeAccessesHierarchically::runOnTypeSystem(LayoutTypeSystem &TS) {
            AIt != ChildEnd;
            ++AIt) {
         if (isInstanceEdge(*AIt))
-          ChildrenHierarchy[AIt];
+          ChildrenHierarchy[AIt] = &PushedEdgesStorage.emplace_back();
       }
 
       revng_log(Log, "Compare children edges");
@@ -565,27 +585,25 @@ bool ArrangeAccessesHierarchically::runOnTypeSystem(LayoutTypeSystem &TS) {
       for (; ARootIt != HierarchyEnd; ARootIt = ARootNext) {
         LoggerIndent ChildIndent{ Log };
 
-        auto &[AEdgeIt, PushedInsideA] = *ARootIt;
+        auto AEdgeIt = ARootIt->first;
+        PushedEdges &PushedInsideA = *ARootIt->second;
 
         revng_log(Log,
                   "comparing AEdge: " << AEdgeIt->first->ID
                                       << " label: " << AEdgeIt->second);
 
         // A vector of instance edges that are contained in AEdgeIt and that
-        // should be pushed through it, along with the new offsets they will
-        // have after the push through.
-        llvm::SmallVector<EdgeWithOffset> ContainedInA;
+        // should be pushed through it.
+        llvm::SmallVector<NeighborIterator> ContainedInA;
 
         // A vector of instance edges that contain AEdgeIt. AEdgeIt will have to
-        // be pushed through all of them. The FinalOE in EdgeWithOffset here
-        // represents the new offset that AEdgeIt will have after being pushed
-        // through them.
-        llvm::SmallVector<EdgeWithOffset> ContainsA;
+        // be pushed through all of them.
+        llvm::SmallVector<NeighborIterator> ContainsA;
 
         for (auto BRootIt = ARootNext; BRootIt != HierarchyEnd; ++BRootIt) {
           LoggerIndent OtherChildIndent{ Log };
 
-          auto &[BEdgeIt, ContainedInB] = *BRootIt;
+          auto BEdgeIt = BRootIt->first;
           revng_log(Log,
                     "with BEdge: " << BEdgeIt->first->ID
                                    << " label: " << BEdgeIt->second);
@@ -594,31 +612,28 @@ bool ArrangeAccessesHierarchically::runOnTypeSystem(LayoutTypeSystem &TS) {
           if (not MaybePushThrough.has_value())
             continue;
 
-          auto &[ToPush, Through, OEAfterPush] = MaybePushThrough.value();
+          // The offsets after the push are computed when edges are pushed
+          const auto &[ToPush, Through, Unused] = MaybePushThrough.value();
           revng_assert(ToPush == AEdgeIt or ToPush == BEdgeIt);
           revng_assert(Through == AEdgeIt or Through == BEdgeIt);
           revng_assert(Through != ToPush);
           if (ToPush == AEdgeIt) {
             revng_assert(Through == BEdgeIt);
             // AEdgeIt can be pushed inside BEdgeIt
-            auto BWithNewAOffset = EdgeWithOffset{ BEdgeIt,
-                                                   std::move(OEAfterPush) };
-            ContainsA.push_back(std::move(BWithNewAOffset));
+            ContainsA.push_back(BEdgeIt);
           } else {
             revng_assert(ToPush == BEdgeIt and Through == AEdgeIt);
             // BEdgeIt can be pushed inside AEdgeIt
-            auto BWithNewBOffset = EdgeWithOffset{ BEdgeIt,
-                                                   std::move(OEAfterPush) };
-            ContainedInA.push_back(std::move(BWithNewBOffset));
+            ContainedInA.push_back(BEdgeIt);
           }
         }
 
         // Now, push all the roots contained in A into A, and remove them from
         // ChildrenHierarchy, since they're not roots anymore.
-        PushedInsideA.reserve(PushedInsideA.size() + ContainedInA.size());
-        PushedInsideA.append(ContainedInA);
-        for (const auto &[PushedInA, Unused] : ContainedInA)
+        for (NeighborIterator PushedInA : ContainedInA) {
+          PushedInsideA.Items.push_back({ PushedInA });
           ChildrenHierarchy.erase(PushedInA);
+        }
 
         // Then, for all the other edges that contain A, A can be pushed through
         // them, along with all the nodes that have already been pushed through
@@ -627,26 +642,15 @@ bool ArrangeAccessesHierarchically::runOnTypeSystem(LayoutTypeSystem &TS) {
         // itelf from ChildrenHierarchy, since it's not a root anymore.
         ARootNext = std::next(ARootIt);
         if (not ContainsA.empty()) {
-          for (const auto &[LargerThanA, FinalOE] : ContainsA) {
+          for (NeighborIterator LargerThanA : ContainsA) {
 
             // If A needs to be pushed through LargerThanA, and all things that
             // were previously pushed pushed through A can now be pushed through
-            // LargerThanA.
-            auto &PushedThroughLargerThanA = ChildrenHierarchy.at(LargerThanA);
-            PushedThroughLargerThanA.reserve(PushedThroughLargerThanA.size()
-                                             + PushedInsideA.size() + 1);
-            for (auto &[EdgeToPush, OEAfterPush] : PushedInsideA) {
-              // We have to recompute the offset of EdgeToPush here, after being
-              // pushed through LargerThanA, because this value was never
-              // computed before, given that these two edges have never been
-              // compared before.
-              PushedThroughLargerThanA.push_back(EdgeWithOffset{
-                EdgeToPush, computeOffsetAfterPush(EdgeToPush, LargerThanA) });
-            }
-            // Then also AEdgeIt can be pushed through LargerThanA. The final
-            // offset of AEdgeIt after being pushed through has already been
-            // computed in advance, so we just use that.
-            PushedThroughLargerThanA.push_back({ AEdgeIt, std::move(FinalOE) });
+            // LargerThanA. Their offsets after being pushed through LargerThanA
+            // are computed when they are pushed.
+            auto &PushedThroughLargerThanA = *ChildrenHierarchy.at(LargerThanA);
+            PushedThroughLargerThanA.Items.push_back({ AEdgeIt,
+                                                       &PushedInsideA });
           }
           // Now AEdgeIt is not a root anymore, so we have to erase it and
           // update ARootNext.
@@ -654,20 +658,64 @@ bool ArrangeAccessesHierarchically::runOnTypeSystem(LayoutTypeSystem &TS) {
         }
       }
 
+      // The edges of a list of pushed edges, recursively including the lists
+      // it refers to, without duplicates, in order of first occurrence.
+      const auto flattenPushedEdges = [](const PushedEdges &List) {
+        llvm::SmallVector<NeighborIterator> Result;
+        llvm::SmallPtrSet<const LayoutTypeSystemNode::Link *, 8> SeenEdges;
+        llvm::SmallPtrSet<const PushedEdges *, 8> SeenLists;
+        const auto Emit = [&](NeighborIterator Edge) {
+          if (SeenEdges.insert(&*Edge).second)
+            Result.push_back(Edge);
+        };
+
+        // Depth-first, with an explicit stack: nesting can be deep. Lists only
+        // refer to lists of edges processed earlier, so there are no cycles,
+        // and a list already visited has already emitted all its edges.
+        struct Frame {
+          const PushedEdges *List;
+          size_t Next;
+        };
+        llvm::SmallVector<Frame> Stack{ { &List, 0 } };
+        SeenLists.insert(&List);
+        while (not Stack.empty()) {
+          Frame &Top = Stack.back();
+          if (Top.Next == Top.List->Items.size()) {
+            Stack.pop_back();
+            // The edge whose list we have just emitted follows the list
+            if (not Stack.empty())
+              Emit(Stack.back().List->Items[Stack.back().Next - 1].Edge);
+            continue;
+          }
+
+          const auto &Item = Top.List->Items[Top.Next++];
+          if (Item.Included == nullptr) {
+            Emit(Item.Edge);
+          } else if (SeenLists.insert(Item.Included).second) {
+            Stack.push_back({ Item.Included, 0 });
+          } else {
+            Emit(Item.Edge);
+          }
+        }
+        return Result;
+      };
+
       llvm::SmallSet<NeighborIterator, 4> EdgesToErase;
       {
         revng_log(Log, "Collect EdgesToErase");
         LoggerIndent IndentCollect{ Log };
-        for (auto &[EdgeToPushThrough, EdgesToPush] : ChildrenHierarchy) {
+        for (auto &[EdgeToPushThrough, Pushed] : ChildrenHierarchy) {
 
-          if (EdgesToPush.empty())
+          if (Pushed->Items.empty())
             continue;
 
           auto *ToPushThrough = EdgeToPushThrough->first;
           ToAnalyze.insert(ToPushThrough);
 
-          for (auto &[PushedEdgeIt, FinalOE] : EdgesToPush) {
+          for (NeighborIterator PushedEdgeIt : flattenPushedEdges(*Pushed)) {
             auto *ToPushDown = PushedEdgeIt->first;
+            OffsetExpression
+              FinalOE = computeOffsetAfterPush(PushedEdgeIt, EdgeToPushThrough);
 
             // We already checked that we don't close an instance loop, but we
             // did it on the graph before any push happened, and edges were only
