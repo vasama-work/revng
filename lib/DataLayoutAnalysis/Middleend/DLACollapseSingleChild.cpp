@@ -20,18 +20,20 @@ using namespace llvm;
 static Logger Log("dla-collapse-single-child");
 
 namespace dla {
-/// Implementation of `CollapseSingleChild::collapseSingle`.
+/// Implementation of `CollapseSingleChild::collapseSingle` and
+/// `CollapseSingleChild::collapseSingleBySize`.
 ///
-/// If \p Survivors is null, \p Node always survives the merges, as callers of
+/// If \p BySize is false, \p Node always survives the merges, as callers of
 /// `collapseSingle` expect. Otherwise, when merging a child at offset 0 that
 /// has more edges than \p Node, \p Node is merged into the child instead:
 /// moving a node's edges is what costs, and a node with many predecessors, each
 /// having it as its single child, would otherwise be merged into each of them
 /// in turn, moving all the remaining ones every time (quadratic). The merged
 /// node is the same, only its ID differs: \p Node is updated to the survivor,
-/// and the survivor's ID is added to \p Survivors.
+/// and, if \p Survivors isn't null, the survivor's ID is added to it.
 static bool collapseSingleImpl(LayoutTypeSystem &TS,
                                LayoutTypeSystemNode *&Node,
+                               bool BySize,
                                llvm::DenseSet<uint64_t> *Survivors) {
   LoggerIndent Indent{ Log };
   bool Changed = false;
@@ -76,11 +78,12 @@ static bool collapseSingleImpl(LayoutTypeSystem &TS,
       auto Degree = [](const LTSN *N) {
         return N->Predecessors.size() + N->Successors.size();
       };
-      if (Survivors != nullptr and Degree(Child) > Degree(Node)) {
+      if (BySize and Degree(Child) > Degree(Node)) {
         revng_log(Log, "Collapsing " << Node->ID << " into " << Child->ID);
         TS.mergeNodes({ /*Into=*/Child, /*From=*/Node });
         Node = Child;
-        Survivors->insert(Node->ID);
+        if (Survivors != nullptr)
+          Survivors->insert(Node->ID);
       } else {
         revng_log(Log, "Collapsing " << Child->ID << " into " << Node->ID);
         TS.mergeNodes({ /*Into=*/Node, /*From=*/Child });
@@ -139,7 +142,12 @@ static bool collapseSingleImpl(LayoutTypeSystem &TS,
 
 bool CollapseSingleChild::collapseSingle(LayoutTypeSystem &TS,
                                          LayoutTypeSystemNode *Node) {
-  return collapseSingleImpl(TS, Node, nullptr);
+  return collapseSingleImpl(TS, Node, /*BySize=*/false, nullptr);
+}
+
+bool CollapseSingleChild::collapseSingleBySize(LayoutTypeSystem &TS,
+                                               LayoutTypeSystemNode *&Node) {
+  return collapseSingleImpl(TS, Node, /*BySize=*/true, nullptr);
 }
 
 bool CollapseSingleChild::runOnTypeSystem(LayoutTypeSystem &TS) {
@@ -159,7 +167,7 @@ bool CollapseSingleChild::runOnTypeSystem(LayoutTypeSystem &TS) {
     uint64_t NodeID = Node->ID;
     if (not Survivors.contains(NodeID)) {
       revng_log(Log, "Analyzing Node: " << NodeID);
-      Changed |= collapseSingleImpl(TS, Node, &Survivors);
+      Changed |= collapseSingleImpl(TS, Node, /*BySize=*/true, &Survivors);
     }
     Node = TS.getNodeAfter(NodeID);
   }

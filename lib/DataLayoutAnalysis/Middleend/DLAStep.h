@@ -232,6 +232,13 @@ public:
   static const constexpr void *getID() { return &ID; }
   static bool collapseSingle(LayoutTypeSystem &TS, LayoutTypeSystemNode *Node);
 
+  /// Like collapseSingle, but when \p Node would absorb a child at offset 0
+  /// that has more edges, \p Node is merged into the child instead, and
+  /// \p Node is updated to it. The merged node is the same, but its ID is the
+  /// child's: callers must not rely on \p Node's identity surviving.
+  static bool collapseSingleBySize(LayoutTypeSystem &TS,
+                                   LayoutTypeSystemNode *&Node);
+
   CollapseSingleChild() :
     Step(ID,
          // Dependencies

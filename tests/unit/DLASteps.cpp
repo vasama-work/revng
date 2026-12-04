@@ -101,6 +101,26 @@ static void checkNode(const LayoutTypeSystem &TS,
     revng_check(ExpectedEqClass.contains(Collapsed));
 }
 
+/// The node that the node with ID \p OriginalID has been merged into, or that
+/// node itself if it survived.
+///
+/// Some steps merge the node with fewer edges into the other, so which node of
+/// an equivalence class survives isn't fixed: check the survivor of the class
+/// rather than a given node, which may have been erased.
+static const LTSN *getSurvivor(const LayoutTypeSystem &TS,
+                               unsigned OriginalID) {
+  const dla::VectEqClasses &Eq = TS.getEqClasses();
+  const LTSN *Result = nullptr;
+  for (const LTSN *N : TS.getLayoutsRange()) {
+    if (Eq.haveSameEqClass(N->ID, OriginalID)) {
+      revng_check(Result == nullptr);
+      Result = N;
+    }
+  }
+  revng_check(Result != nullptr);
+  return Result;
+}
+
 // Test cases
 
 /// Test an equality CC with a pointer edge
@@ -721,6 +741,9 @@ BOOST_AUTO_TEST_CASE(DeduplicateFields_commonNodeSymmetric) {
   OffsetExpression OE{};
   OE.Offset = 0;
   TS.addInstanceLink(NodeA1, NodeB, std::move(OE));
+  const unsigned UnionID = NodeUnion->ID;
+  const unsigned BID = NodeB->ID;
+  const unsigned C1ID = NodeC1->ID;
 
   // Run steps
   VerifyLog.enable();
@@ -741,9 +764,17 @@ BOOST_AUTO_TEST_CASE(DeduplicateFields_commonNodeSymmetric) {
 
   // Check TS
   revng_check(TS.getNumLayouts() == 3);
-  checkNode(TS, NodeUnion, 16, AllChildrenAreNonInterfering, { 0, 1, 5 });
-  checkNode(TS, NodeB, 8, AllChildrenAreNonInterfering, { 2 });
-  checkNode(TS, NodeC1, 8, AllChildrenAreNonInterfering, { 3, 4, 6, 7 });
+  checkNode(TS,
+            getSurvivor(TS, UnionID),
+            16,
+            AllChildrenAreNonInterfering,
+            { 0, 1, 5 });
+  checkNode(TS, getSurvivor(TS, BID), 8, AllChildrenAreNonInterfering, { 2 });
+  checkNode(TS,
+            getSurvivor(TS, C1ID),
+            8,
+            AllChildrenAreNonInterfering,
+            { 3, 4, 6, 7 });
 }
 
 BOOST_AUTO_TEST_CASE(DeduplicateFields_commonNodeAsymmetric) {
@@ -762,6 +793,8 @@ BOOST_AUTO_TEST_CASE(DeduplicateFields_commonNodeAsymmetric) {
   OffsetExpression OE{};
   OE.Offset = 0;
   TS.addInstanceLink(NodeA1, NodeD, std::move(OE));
+  const unsigned UnionID = NodeUnion->ID;
+  const unsigned C1ID = NodeC1->ID;
 
   // Run steps
   VerifyLog.enable();
@@ -782,8 +815,16 @@ BOOST_AUTO_TEST_CASE(DeduplicateFields_commonNodeAsymmetric) {
 
   // Check TS
   revng_check(TS.getNumLayouts() == 2);
-  checkNode(TS, NodeUnion, 12, AllChildrenAreInterfering, { 0, 1, 5 });
-  checkNode(TS, NodeC1, 8, AllChildrenAreNonInterfering, { 2, 3, 4, 6, 7 });
+  checkNode(TS,
+            getSurvivor(TS, UnionID),
+            12,
+            AllChildrenAreInterfering,
+            { 0, 1, 5 });
+  checkNode(TS,
+            getSurvivor(TS, C1ID),
+            8,
+            AllChildrenAreNonInterfering,
+            { 2, 3, 4, 6, 7 });
 }
 
 BOOST_AUTO_TEST_CASE(DeduplicateFields_commonNodeAsymmetricCollapse) {

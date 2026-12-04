@@ -303,7 +303,21 @@ mergeIfTopologicallyEq(LayoutTypeSystem &TS,
   for (const auto &[N1, N2] : llvm::zip(Subtree1, Subtree2))
     MergeClasses.unionSets(N1, N2);
 
+  // The root of the subtree with more edges survives, the one of ToKeep if
+  // they have as many. Merging a node moves all its edges: always keeping
+  // ToKeep's root, a node with many edges, shared by many nodes with fields,
+  // was merged into one small field after another, moving all its edges every
+  // time (quadratic). The merged node is the same either way, but its ID
+  // differs, which can change the order of later merges and the numbering of
+  // the resulting types. Degrees are taken before any merge.
   LTSN *ChildToKeep = ToKeep.first;
+  {
+    auto Degree = [](const LTSN *N) {
+      return N->Predecessors.size() + N->Successors.size();
+    };
+    if (Degree(ToMerge.first) > Degree(ChildToKeep))
+      ChildToKeep = ToMerge.first;
+  }
   std::set<LTSN *> ErasedNodes;
   std::set<LTSN *> PreservedNodes;
   for (EquivalenceClasses<LTSN *>::iterator I = MergeClasses.begin(),
@@ -336,8 +350,8 @@ mergeIfTopologicallyEq(LayoutTypeSystem &TS,
   if (VerifyLog.isEnabled())
     revng_assert(TS.verifyDAG());
 
-  // The root of Subtree1 should always be preserved
-  revng_assert(PreservedNodes.contains(ToKeep.first));
+  // The surviving root should always be preserved
+  revng_assert(PreservedNodes.contains(ChildToKeep));
 
   return { true, PreservedNodes, ErasedNodes };
 }
@@ -358,8 +372,14 @@ bool DeduplicateFields::runOnTypeSystem(LayoutTypeSystem &TS) {
 
   llvm::SmallPtrSet<LTSN *, 16> VisitedNodes;
 
-  for (LTSN *Root : llvm::nodes(&TS)) {
-    revng_assert(Root != nullptr);
+  // Visit the roots in ID order, as the nodes present at each point: a root
+  // can be merged into its child (see collapseSingleBySize below) and erased,
+  // so we keep track of the next one by ID rather than through an iterator.
+  auto Nodes = TS.getLayoutsRange();
+  uint64_t RootID = 0;
+  for (LTSN *Root = Nodes.empty() ? nullptr : *Nodes.begin(); Root != nullptr;
+       Root = TS.getNodeAfter(RootID)) {
+    RootID = Root->ID;
     if (not isRoot(Root))
       continue;
 
@@ -456,6 +476,9 @@ bool DeduplicateFields::runOnTypeSystem(LayoutTypeSystem &TS) {
                 revng_log(Log, "skip pointer edge");
               }
 
+              // Either root may survive the merge, which may destroy the Link
+              // that NotMergedNode refers to: copy it.
+              LTSN *const NotMergedPtr = NotMergedNode;
               auto &&[IsMerged,
                       Preserved,
                       Erased] = mergeIfTopologicallyEq(TS,
@@ -472,8 +495,10 @@ bool DeduplicateFields::runOnTypeSystem(LayoutTypeSystem &TS) {
               revng_assert(not Preserved.empty());
               revng_assert(not Erased.empty());
 
-              // Check that the node that was meant to be preserved was actually
-              // preserved, and not erased.
+              // One of the two roots survived, the other was merged into it.
+              // Either way, the merged node is an original field: below, it's
+              // re-enqueued for comparison and removed from
+              // AnalyzedNodesNotMerged, and CurChild isn't marked as analyzed.
               // Notice that later collapseSingle can remove even more nodes.
               // In principle we should add them to Erased and remove them
               // from Preserved.
@@ -482,13 +507,14 @@ bool DeduplicateFields::runOnTypeSystem(LayoutTypeSystem &TS) {
               // AnalyzedNodesNotMerged, and to set boolean flags to control
               // iteration.
               // Hence, we can get away without updating Preserved and Erased.
-              revng_assert(not Erased.contains(NotMergedNode));
-              revng_assert(Preserved.contains(NotMergedNode));
-
-              // This should always be true, since whenever we merge we are at
-              // least erasing CurChild, merging it with NotMergedNode.
-              FieldsMerged |= Erased.contains(CurChild);
-              revng_assert(FieldsMerged);
+              LTSN *const Survivor = Preserved.contains(CurChild) ?
+                                       CurChild :
+                                       NotMergedPtr;
+              LTSN *const Absorbed = Survivor == CurChild ? NotMergedPtr :
+                                                            CurChild;
+              revng_assert(Erased.contains(Absorbed));
+              revng_assert(Preserved.contains(Survivor));
+              FieldsMerged = true;
 
               TypeSystemChanged = true;
               NodeWithFieldsChanged = true;
@@ -497,7 +523,7 @@ bool DeduplicateFields::runOnTypeSystem(LayoutTypeSystem &TS) {
               // Copy the post_order into a SmallVector, since collapseSingle
               // might mutate the graph and screw up the po_iterator.
               for (auto &N : llvm::SmallVector<LTSN *>{
-                     post_order(NonPointerFilterT(NotMergedNode)) })
+                     post_order(NonPointerFilterT(Survivor)) })
                 CollapseSingleChild::collapseSingle(TS, N);
 
               revng_log(Log, "The merge has erased the following nodes:");
@@ -572,7 +598,11 @@ bool DeduplicateFields::runOnTypeSystem(LayoutTypeSystem &TS) {
 
       // Collapse the union node if we are left with only one member
       if (NodeWithFieldsChanged) {
-        bool Changed = CollapseSingleChild::collapseSingle(TS, NodeWithFields);
+        // NodeWithFields isn't used afterwards, so it may be merged into its
+        // child.
+        bool
+          Changed = CollapseSingleChild::collapseSingleBySize(TS,
+                                                              NodeWithFields);
         TypeSystemChanged |= Changed;
       }
     }
